@@ -13,13 +13,13 @@ public enum StrategyOrigin
     /// <summary>The user wrote it on the Strategies page.</summary>
     User,
 
-    /// <summary>The agent saved it in a conversation or a task run.</summary>
+    /// <summary>The agent saved it in a conversation with the user.</summary>
     AgentChat,
 
     /// <summary>The agent read it from an address or a text the user gave.</summary>
     Import,
 
-    /// <summary>The scheduled discovery found it on the web or in the news.</summary>
+    /// <summary>Saved by an unattended run that reads outside text: strategy discovery or a scheduled task.</summary>
     Discovery,
 }
 

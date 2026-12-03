@@ -42,9 +42,11 @@ ALTER TABLE agent_memories ADD COLUMN replaced_by TEXT;
 
 CREATE INDEX ix_agent_memories_replaced ON agent_memories (replaced_at) WHERE replaced_at IS NOT NULL;
 
--- The Memory page wrote without a session; the agent always wrote with one. A memory whose session
--- was deleted since has none either, and cannot be told from the user's any more.
-UPDATE agent_memories SET origin = 'user' WHERE session_id IS NULL;
+-- The old "source" column said "conversation" or "task". A task memory stays a task memory, also when
+-- its session was deleted. The Memory page wrote without a session, so a conversation memory without
+-- one is the user's. Each statement overrules the one before it.
+UPDATE agent_memories SET origin = 'task' WHERE source = 'task';
+UPDATE agent_memories SET origin = 'user' WHERE session_id IS NULL AND source = 'conversation';
 UPDATE agent_memories SET origin = 'task'
 WHERE session_id IN (SELECT id FROM agent_sessions WHERE purpose IN ('task', 'discovery', 'import'));
 

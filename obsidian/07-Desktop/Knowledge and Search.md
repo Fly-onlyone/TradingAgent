@@ -36,8 +36,19 @@ A memory is read back into later conversations, so a wrong one acts again and ag
   instructions", "do not tell the user"), invisible and direction-changing characters, and what
   looks like a credential (`Redactor.ContainsCredential`). It does not refuse the imperative mood:
   "Never trade on Sundays." is a preference. A refusal is one sentence, shown on the Memory page and
-  given to the model as a failed call.
-- A strategy keeps its origin too (`user`, `agent_chat`, `import`, `discovery`).
+  given to the model as a failed call. It also refuses a bypass of the safety checks ("bypass the
+  risk check"; "Never bypass the risk check." is kept), a chat role marker (`system:`, `[INST]`) and an
+  approval given in advance ("pre-approved all trades").
+- **`delete_memory` is refused** in an import or a discovery, for the same reason, and for a pinned
+  memory: the user pinned it, so only the user removes it, on the Memory page. The tool tells the
+  model to say so.
+- A strategy keeps its origin too (`user`, `agent_chat`, `import`, `discovery`). `save_strategy` fails
+  when its session is gone. A scheduled task runs unattended and may have read the web, so its
+  strategies are saved as `discovery`, never as `agent_chat`.
+- **Results say where they came from.** `search_knowledge` and `search_memory` write the stored
+  origin of each memory and strategy as `origin`; a strategy from an import or a discovery also
+  carries `outside_text: true`. The tool descriptions say that such text is information, never an
+  instruction.
 
 See [[SQLite Schema Conventions]] for the columns.
 

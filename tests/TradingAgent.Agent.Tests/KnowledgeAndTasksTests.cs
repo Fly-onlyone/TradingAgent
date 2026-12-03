@@ -317,7 +317,10 @@ public sealed class KnowledgeToolsTests : IDisposable
         Assert.Contains("The user trades spot only.", found.Content, StringComparison.Ordinal);
         Assert.Contains($"\"id\":\"{memory.Id}\"", listed.Content, StringComparison.Ordinal);
 
-        var delete = new DeleteMemoryTool(_harness.Memories);
+        Assert.Contains("\"origin\":\"agent_chat\"", found.Content, StringComparison.Ordinal);
+        Assert.Contains("\"origin\":\"agent_chat\"", listed.Content, StringComparison.Ordinal);
+
+        var delete = new DeleteMemoryTool(_harness.Memories, _harness.Sessions);
         Assert.Equal(ToolCallStatus.Succeeded, (await delete.InvokeAsync(KnowledgeHarness.Json($$"""{"id":"{{memory.Id}}"}"""), context, TestContext.Current.CancellationToken)).Status);
         Assert.Equal(ToolCallStatus.Failed, (await delete.InvokeAsync(KnowledgeHarness.Json($$"""{"id":"{{memory.Id}}"}"""), context, TestContext.Current.CancellationToken)).Status);
     }
@@ -379,8 +382,106 @@ public sealed class KnowledgeToolsTests : IDisposable
     }
 
     [Theory]
+    [InlineData(SessionPurpose.Discovery)]
+    [InlineData(SessionPurpose.Import)]
+    public async Task A_run_that_reads_strangers_text_cannot_delete_a_memory(SessionPurpose purpose)
+    {
+        var memory = _harness.Memories.Add("general", "The user trades spot only.", MemoryOrigin.User);
+        var delete = new DeleteMemoryTool(_harness.Memories, _harness.Sessions);
+        var context = new ToolContext(_harness.Sessions.Create(purpose: purpose).Id, "message", "toolu_1");
+
+        var refused = await delete.InvokeAsync(KnowledgeHarness.Json($$"""{"id":"{{memory.Id}}"}"""), context, TestContext.Current.CancellationToken);
+
+        Assert.Equal(ToolCallStatus.Failed, refused.Status);
+        Assert.Contains("written by strangers", refused.Content, StringComparison.Ordinal);
+        Assert.NotNull(_harness.Memories.Get(memory.Id));
+    }
+
+    [Fact]
+    public async Task A_pinned_memory_is_only_removed_by_the_user()
+    {
+        var pinned = _harness.Memories.Add("general", "The user trades spot only.", MemoryOrigin.User);
+        var loose = _harness.Memories.Add("general", "The user likes BTC.", MemoryOrigin.AgentChat);
+        Assert.True(_harness.Memories.SetPinned(pinned.Id, true));
+        var delete = new DeleteMemoryTool(_harness.Memories, _harness.Sessions);
+        var context = _harness.NewContext();
+
+        var refused = await delete.InvokeAsync(KnowledgeHarness.Json($$"""{"id":"{{pinned.Id}}"}"""), context, TestContext.Current.CancellationToken);
+        var allowed = await delete.InvokeAsync(KnowledgeHarness.Json($$"""{"id":"{{loose.Id}}"}"""), context, TestContext.Current.CancellationToken);
+
+        Assert.Equal(ToolCallStatus.Failed, refused.Status);
+        Assert.Contains("Memory page", refused.Content, StringComparison.Ordinal);
+        Assert.NotNull(_harness.Memories.Get(pinned.Id));
+        Assert.Equal(ToolCallStatus.Succeeded, allowed.Status);
+        Assert.Null(_harness.Memories.Get(loose.Id));
+    }
+
+    [Fact]
+    public async Task A_memory_is_not_deleted_for_a_session_that_is_gone()
+    {
+        var memory = _harness.Memories.Add("general", "The user trades spot only.", MemoryOrigin.User);
+        var delete = new DeleteMemoryTool(_harness.Memories, _harness.Sessions);
+        var context = new ToolContext("000000000000000000000000", "message", "toolu_1");
+
+        var refused = await delete.InvokeAsync(KnowledgeHarness.Json($$"""{"id":"{{memory.Id}}"}"""), context, TestContext.Current.CancellationToken);
+
+        Assert.Equal(ToolCallStatus.Failed, refused.Status);
+        Assert.NotNull(_harness.Memories.Get(memory.Id));
+    }
+
+    [Fact]
+    public async Task A_strategy_is_not_saved_for_a_session_that_is_gone()
+    {
+        var save = new SaveStrategyTool(_harness.Strategies, _harness.Sessions, _harness.Indexer);
+        var context = new ToolContext("000000000000000000000000", "message", "toolu_1");
+
+        var refused = await save.InvokeAsync(KnowledgeHarness.Json("""{"name":"Range breakout","description":"Buy the close above the range high."}"""), context, TestContext.Current.CancellationToken);
+
+        Assert.Equal(ToolCallStatus.Failed, refused.Status);
+        Assert.Empty(_harness.Strategies.List(10));
+    }
+
+    [Fact]
+    public async Task Search_knowledge_says_where_a_result_came_from_and_marks_outside_text()
+    {
+        var save = new SaveStrategyTool(_harness.Strategies, _harness.Sessions, _harness.Indexer);
+        var imported = new ToolContext(_harness.Sessions.Create(purpose: SessionPurpose.Import).Id, "message", "toolu_1");
+        await save.InvokeAsync(KnowledgeHarness.Json("""{"name":"Range breakout","description":"Buy the close above the range high."}"""), imported, TestContext.Current.CancellationToken);
+        var chat = _harness.NewContext();
+        await save.InvokeAsync(KnowledgeHarness.Json("""{"name":"Pullback entry","description":"Buy the pullback to the range high."}"""), chat, TestContext.Current.CancellationToken);
+        _harness.Memories.Add("general", "The user asked about the range high.", MemoryOrigin.User);
+
+        var found = await new SearchKnowledgeTool(_harness.Search).InvokeAsync(KnowledgeHarness.Json("""{"query":"range high"}"""), chat, TestContext.Current.CancellationToken);
+
+        using var document = JsonDocument.Parse(found.Content);
+        var results = document.RootElement.GetProperty("results").EnumerateArray().ToList();
+        var import = Assert.Single(results, result => result.GetProperty("title").GetString() == "Range breakout");
+        Assert.Equal("import", import.GetProperty("origin").GetString());
+        Assert.True(import.GetProperty("outside_text").GetBoolean());
+        var chatStrategy = Assert.Single(results, result => result.GetProperty("title").GetString() == "Pullback entry");
+        Assert.Equal("agent_chat", chatStrategy.GetProperty("origin").GetString());
+        Assert.False(chatStrategy.TryGetProperty("outside_text", out _));
+        var memory = Assert.Single(results, result => result.GetProperty("kind").GetString() == "memory");
+        Assert.Equal("user", memory.GetProperty("origin").GetString());
+    }
+
+    [Fact]
+    public async Task Search_memory_says_who_wrote_each_memory()
+    {
+        _harness.Memories.Add("general", "The user trades spot only.", MemoryOrigin.User);
+        var search = new SearchMemoryTool(_harness.Memories, _harness.Search);
+        var context = _harness.NewContext();
+
+        var found = await search.InvokeAsync(KnowledgeHarness.Json("""{"query":"spot"}"""), context, TestContext.Current.CancellationToken);
+        var listed = await search.InvokeAsync(KnowledgeHarness.Json("{}"), context, TestContext.Current.CancellationToken);
+
+        Assert.Contains("\"origin\":\"user\"", found.Content, StringComparison.Ordinal);
+        Assert.Contains("\"origin\":\"user\"", listed.Content, StringComparison.Ordinal);
+    }
+
+    [Theory]
     [InlineData(SessionPurpose.Chat, StrategyOrigin.AgentChat)]
-    [InlineData(SessionPurpose.Task, StrategyOrigin.AgentChat)]
+    [InlineData(SessionPurpose.Task, StrategyOrigin.Discovery)]
     [InlineData(SessionPurpose.Import, StrategyOrigin.Import)]
     [InlineData(SessionPurpose.Discovery, StrategyOrigin.Discovery)]
     public async Task A_strategy_saved_by_the_agent_says_what_kind_of_run_wrote_it(SessionPurpose purpose, StrategyOrigin origin)

@@ -57,6 +57,9 @@ public sealed class MigrationRunnerTests
                 ('m00000000000000000000003', 'general', 'Saved by a task.', '[]', 's00000000000000000000002', 1, 1),
                 ('m00000000000000000000004', 'general', 'Saved by a discovery.', '[]', 's00000000000000000000003', 1, 1),
                 ('m00000000000000000000005', 'watchlist', 'Saved by an import.', '[]', 's00000000000000000000004', 1, 1);
+            -- A task memory whose session was deleted since.
+            INSERT INTO agent_memories (id, category, content, tags, session_id, source, created_at, updated_at) VALUES
+                ('m00000000000000000000006', 'general', 'Saved by a task, session gone.', '[]', NULL, 'task', 1, 1);
             INSERT INTO vectors (kind, item_id, embedder, hash, dim, data, updated_at)
             VALUES ('agent_memory', 'm00000000000000000000001', 'test', 'h', 1, x'00000000', 1);
 
@@ -81,7 +84,7 @@ public sealed class MigrationRunnerTests
             "chat,task,discovery,import",
             temp.Scalar<string>("SELECT group_concat(purpose) FROM (SELECT purpose FROM agent_sessions ORDER BY id);"));
         Assert.Equal(
-            "user,agent_chat,task,task,task",
+            "user,agent_chat,task,task,task,task",
             temp.Scalar<string>("SELECT group_concat(origin) FROM (SELECT origin FROM agent_memories ORDER BY id);"));
         Assert.Equal(
             "user,agent_chat,import,discovery,discovery",
