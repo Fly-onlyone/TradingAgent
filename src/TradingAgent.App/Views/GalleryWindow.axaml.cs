@@ -3,6 +3,7 @@ using Avalonia.Controls;
 using Avalonia.Media.Imaging;
 using Avalonia.Threading;
 using TradingAgent.App.Theme;
+using TradingAgent.App.ViewModels;
 
 namespace TradingAgent.App.Views;
 
@@ -17,7 +18,16 @@ public sealed partial class GalleryWindow : Window
     public GalleryWindow()
     {
         InitializeComponent();
+
+        // The gallery has no view model: the tiles are built here, one set per size, from the presets.
+        // The tile of the theme in use shows its edge, as in the app.
+        var inUse = (Application.Current as ShellApp)?.Preset;
+        TilesLarge.ItemsSource = BuildTiles(inUse);
+        TilesCompact.ItemsSource = BuildTiles(inUse);
     }
+
+    private static List<ThemeChoiceViewModel> BuildTiles(ThemePreset? inUse) =>
+        [.. ThemePreset.All.Select(preset => new ThemeChoiceViewModel(preset) { IsActive = ReferenceEquals(preset, inUse) })];
 
     /// <summary>True when the command line asks for the gallery instead of the app.</summary>
     public static bool IsRequested(string[] args) => Array.IndexOf(args, Argument) >= 0;
@@ -28,13 +38,14 @@ public sealed partial class GalleryWindow : Window
     /// </summary>
     public static (ThemePreset Preset, string? ShotFile) Options(string[] args)
     {
-        string? Value(string name)
-        {
-            var index = Array.IndexOf(args, name);
-            return index >= 0 && index + 1 < args.Length ? args[index + 1] : null;
-        }
+        return (ThemePreset.ById(OptionValue(args, "--theme")), OptionValue(args, "--shot"));
+    }
 
-        return (ThemePreset.ById(Value("--theme")), Value("--shot"));
+    /// <summary>The word after <paramref name="name"/> on the command line, or null; shared with the page pictures.</summary>
+    internal static string? OptionValue(string[] args, string name)
+    {
+        var index = Array.IndexOf(args, name);
+        return index >= 0 && index + 1 < args.Length ? args[index + 1] : null;
     }
 
     /// <summary>Saves a picture of the whole gallery, however long it is, as a PNG file.</summary>

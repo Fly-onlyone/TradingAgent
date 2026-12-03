@@ -4,6 +4,7 @@
         xmlns:c="using:TradingAgent.App.Controls"
         xmlns:fx="using:TradingAgent.App.Effects"
         xmlns:m="using:TradingAgent.App.Motion"
+        xmlns:v="using:TradingAgent.App.Views"
         x:Class="TradingAgent.App.Views.MainWindow"
         x:DataType="vm:MainViewModel"
         Title="{Binding WindowTitle}"
@@ -125,13 +126,16 @@
     <Style Selector="Border.notification.read">
       <Setter Property="Opacity" Value="0.6" />
     </Style>
-    <!-- The count on the bell: a red pill on its upper right corner. -->
+    <!--
+      The count on the bell: a pill on its upper right corner, in the accent colour. Not in the error
+      colour: an unread message is not an error, and red stays for what went wrong.
+    -->
     <Style Selector="Border.badge">
       <Setter Property="MinWidth" Value="20" />
       <Setter Property="Height" Value="20" />
       <Setter Property="Padding" Value="6,0" />
       <Setter Property="CornerRadius" Value="10" />
-      <Setter Property="Background" Value="{DynamicResource ErrorBrush}" />
+      <Setter Property="Background" Value="{DynamicResource AccentBrush}" />
       <Setter Property="HorizontalAlignment" Value="Right" />
       <Setter Property="VerticalAlignment" Value="Top" />
       <Setter Property="Margin" Value="0,-8,-10,0" />
@@ -207,7 +211,7 @@
             <Image Source="/Assets/coin.png" Width="24" Height="24" />
             <TextBlock Classes="subtitle2 bold"
                        VerticalAlignment="Center"
-                       Foreground="{DynamicResource GradientPrimaryBrush}"
+                       Foreground="{DynamicResource GradientPrimarySecondaryBrush}"
                        Text="{Binding WindowTitle}" />
           </StackPanel>
 
@@ -226,7 +230,7 @@
               <Panel>
                 <PathIcon Data="{StaticResource IconNotifications}" />
                 <Border Classes="badge" IsVisible="{Binding Header.Notifications.HasUnread, FallbackValue=False}">
-                  <TextBlock FontSize="12" FontWeight="Medium" Foreground="White" HorizontalAlignment="Center" VerticalAlignment="Center"
+                  <TextBlock FontSize="12" FontWeight="Medium" Foreground="{DynamicResource AccentContrastBrush}" HorizontalAlignment="Center" VerticalAlignment="Center"
                              Text="{Binding Header.Notifications.BadgeText}" />
                 </Border>
               </Panel>
@@ -305,43 +309,7 @@
                         <Button Classes="themeTile"
                                 AutomationProperties.Name="{Binding Label}"
                                 Click="OnThemeChosen">
-                          <Border Width="110"
-                                  Padding="8"
-                                  CornerRadius="{DynamicResource RadiusCard}"
-                                  BorderThickness="1.5"
-                                  Classes.active="{Binding IsActive}">
-                            <Border.Styles>
-                              <Style Selector="Border" x:DataType="vm:ThemeChoiceViewModel">
-                                <Setter Property="Background" Value="{Binding Tint}" />
-                                <Setter Property="BorderBrush" Value="Transparent" />
-                              </Style>
-                              <Style Selector="Border.active" x:DataType="vm:ThemeChoiceViewModel">
-                                <Setter Property="Background" Value="{Binding ActiveTint}" />
-                                <Setter Property="BorderBrush" Value="{Binding Accent}" />
-                              </Style>
-                            </Border.Styles>
-                            <StackPanel Spacing="6">
-                              <Border Height="24" CornerRadius="{DynamicResource RadiusCard}" Background="{Binding Preview}" ClipToBounds="True">
-                                <PathIcon Width="16" Height="16" Foreground="White" Data="{StaticResource IconCheck}" IsVisible="{Binding IsActive}" />
-                              </Border>
-                              <TextBlock FontSize="11.2"
-                                         LetterSpacing="0.336"
-                                         HorizontalAlignment="Center"
-                                         Text="{Binding Label}"
-                                         Classes.active="{Binding IsActive}">
-                                <TextBlock.Styles>
-                                  <Style Selector="TextBlock">
-                                    <Setter Property="FontWeight" Value="Medium" />
-                                    <Setter Property="Foreground" Value="{DynamicResource TextSecondaryBrush}" />
-                                  </Style>
-                                  <Style Selector="TextBlock.active" x:DataType="vm:ThemeChoiceViewModel">
-                                    <Setter Property="FontWeight" Value="Bold" />
-                                    <Setter Property="Foreground" Value="{Binding Accent}" />
-                                  </Style>
-                                </TextBlock.Styles>
-                              </TextBlock>
-                            </StackPanel>
-                          </Border>
+                          <v:ThemeTileView Classes="compact" />
                         </Button>
                       </DataTemplate>
                     </ItemsControl.ItemTemplate>

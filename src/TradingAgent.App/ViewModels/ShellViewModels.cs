@@ -1,5 +1,6 @@
 using Avalonia.Controls;
 using Avalonia.Media;
+using Avalonia.Media.Immutable;
 using Avalonia.Threading;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
@@ -46,31 +47,40 @@ internal sealed record NavItemViewModel(PageViewModel Page, string Icon, string?
     public bool IsLaterGroup => Group is not null && Line != NavLine.Never;
 }
 
-/// <summary>One preset in the theme selector.</summary>
+/// <summary>One preset in the theme selector: a small picture of the theme, in its own colours.</summary>
+/// <remarks>
+/// The brushes are made from this preset, not read from the theme in use, so every tile shows its
+/// own theme whichever one is chosen.
+/// </remarks>
 internal sealed partial class ThemeChoiceViewModel(ThemePreset preset) : ObservableObject
 {
     public ThemePreset Preset { get; } = preset;
 
     public string Label => Preset.Label;
 
-    /// <summary>The preview bar: primary, secondary and accent colour of the preset.</summary>
-    public IBrush Preview { get; } = new LinearGradientBrush
-    {
-        StartPoint = new Avalonia.RelativePoint(0, 0, Avalonia.RelativeUnit.Relative),
-        EndPoint = new Avalonia.RelativePoint(1, 1, Avalonia.RelativeUnit.Relative),
-        GradientStops =
-        {
-            new GradientStop(preset.Primary.Main, 0),
-            new GradientStop(preset.Secondary.Main, 0.5),
-            new GradientStop(preset.Accent.Main, 1),
-        },
-    }.ToImmutable();
+    public IBrush Background { get; } = new ImmutableSolidColorBrush(preset.Background);
 
-    public IBrush Accent { get; } = new SolidColorBrush(preset.Primary.Main).ToImmutable();
+    /// <summary>The flowing line of the theme, still and left to right: the stops of every card's top line.</summary>
+    public IBrush Bar { get; } = new ImmutableLinearGradientBrush(
+        ThemeBuilder.AccentStops(preset),
+        startPoint: new Avalonia.RelativePoint(0, 0.5, Avalonia.RelativeUnit.Relative),
+        endPoint: new Avalonia.RelativePoint(1, 0.5, Avalonia.RelativeUnit.Relative));
 
-    public IBrush Tint { get; } = new SolidColorBrush(ThemeBuilder.Alpha(preset.Primary.Main, 0.04)).ToImmutable();
+    /// <summary>Primary, secondary, accent, then the colours of a rise and a fall.</summary>
+    public IReadOnlyList<IBrush> Dots { get; } =
+    [
+        new ImmutableSolidColorBrush(preset.Primary.Main),
+        new ImmutableSolidColorBrush(preset.Secondary.Main),
+        new ImmutableSolidColorBrush(preset.Accent.Main),
+        new ImmutableSolidColorBrush(preset.Bullish),
+        new ImmutableSolidColorBrush(preset.Bearish),
+    ];
 
-    public IBrush ActiveTint { get; } = new SolidColorBrush(ThemeBuilder.Alpha(preset.Primary.Main, 0.12)).ToImmutable();
+    /// <summary>The preset's primary colour: the edge and the label of the tile while its theme is in use.</summary>
+    public IBrush Accent { get; } = new ImmutableSolidColorBrush(preset.Primary.Main);
+
+    /// <summary>The label at rest, in the preset's own quiet text colour, which reads on its background.</summary>
+    public IBrush LabelBrush { get; } = new ImmutableSolidColorBrush(preset.TextSecondary);
 
     [ObservableProperty]
     public partial bool IsActive { get; set; }

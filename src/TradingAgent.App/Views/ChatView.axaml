@@ -256,9 +256,9 @@
                 <PathIcon Data="{StaticResource IconCheckCircle}" />
               </c:Chip.Icon>
             </c:Chip>
-            <c:Chip Classes="outlined small info" Content="Thinking" IsVisible="{Binding IsRunning}">
+            <c:Chip Classes="outlined small secondary" Content="Thinking" IsVisible="{Binding IsRunning}">
               <c:Chip.Icon>
-                <c:Spinner Width="12" Height="12" Thickness="5" Margin="4,0,0,0" Foreground="{DynamicResource InfoBrush}" />
+                <c:Spinner Width="12" Height="12" Thickness="5" Margin="4,0,0,0" Foreground="{DynamicResource SecondaryBrush}" />
               </c:Chip.Icon>
             </c:Chip>
             <ToggleButton Classes="iconToggle"
@@ -350,15 +350,15 @@
                         </Border>
 
                         <StackPanel Orientation="Horizontal" Spacing="12" IsVisible="{Binding IsWaiting}">
-                          <c:ThinkingDots VerticalAlignment="Center" Margin="0,8,0,0" Fill="{DynamicResource PrimaryBrush}" />
+                          <c:ThinkingDots VerticalAlignment="Center" Margin="0,8,0,0" Fill="{DynamicResource SecondaryBrush}" />
                           <TextBlock Classes="caption secondary" VerticalAlignment="Center" Text="Thinking..." />
                         </StackPanel>
                         <c:Skeleton Height="2" CornerRadius="1" MinWidth="160"
-                                    Color="{DynamicResource PrimaryColor}" FaintOpacity="0" StrongOpacity="0.4"
+                                    Color="{DynamicResource SecondaryColor}" FaintOpacity="0" StrongOpacity="0.4"
                                     IsVisible="{Binding IsWaiting}" />
 
                         <c:MarkdownView Text="{Binding Content}" IsVisible="{Binding Content, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
-                        <c:BlinkCaret Background="{DynamicResource PrimaryBrush}" IsVisible="{Binding IsStreaming}" />
+                        <c:BlinkCaret Background="{DynamicResource SecondaryBrush}" IsVisible="{Binding IsStreaming}" />
 
                         <TextBlock Classes="body2" Foreground="{DynamicResource ErrorBrush}" TextWrapping="Wrap" Text="{Binding Note}"
                                    IsVisible="{Binding HasNote}" />
@@ -395,7 +395,7 @@
                                   <TextBlock Grid.Column="1" Classes="caption semibold" VerticalAlignment="Center" Text="{Binding Label}" />
                                   <TextBlock Grid.Column="2" Classes="mono secondary" FontSize="11.2" VerticalAlignment="Center"
                                              TextTrimming="CharacterEllipsis" Text="{Binding KeyArgument}" />
-                                  <c:Chip Grid.Column="3" Classes="outlined small" Height="20" FontSize="10.4" Padding="6,0"
+                                  <c:Chip Grid.Column="3" Classes="outlined small secondary" Height="20" FontSize="10.4" Padding="6,0"
                                           Content="{Binding Duration}" IsVisible="{Binding HasDuration}" />
                                   <Panel Grid.Column="4" Width="18" Height="18" VerticalAlignment="Center">
                                     <PathIcon Width="18" Height="18" Foreground="{DynamicResource TextSecondaryBrush}" Data="{StaticResource IconExpandMore}" IsVisible="{Binding !IsExpanded}" />

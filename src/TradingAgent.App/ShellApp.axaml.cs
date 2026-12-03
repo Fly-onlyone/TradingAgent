@@ -153,6 +153,7 @@ public sealed partial class ShellApp : Application
 
             // Before the window: it opens in the chosen look, not in the default one.
             var appearance = _services.GetRequiredService<AppearanceState>();
+            PageShots.ApplyThemeOverride(appearance);
             ApplyAppearance(appearance);
             appearance.Changed += (_, _) => ApplyAppearance(appearance);
 

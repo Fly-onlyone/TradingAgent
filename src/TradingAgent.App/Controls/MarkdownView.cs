@@ -229,7 +229,7 @@ public sealed class MarkdownView : StackPanel
 
         _primary = Brush("TextPrimaryBrush", Brushes.White);
         _secondary = Brush("TextSecondaryBrush", Brushes.Gray);
-        _accent = Brush("PrimaryBrush", Brushes.Orange);
+        _accent = Brush("SecondaryBrush", Brushes.Orange);
         _codeBackground = Brush("ActionHoverBrush", Brushes.Transparent);
         _border = Brush("DividerBrush", Brushes.Gray);
         _mono = this.TryFindResource("FontMono", out var font) && font is FontFamily family ? family : FontFamily.Default;

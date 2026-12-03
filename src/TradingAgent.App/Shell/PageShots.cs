@@ -5,7 +5,9 @@ using Avalonia.Media.Imaging;
 using Avalonia.Threading;
 using TradingAgent.App.Effects;
 using TradingAgent.App.Motion;
+using TradingAgent.App.Theme;
 using TradingAgent.App.ViewModels;
+using TradingAgent.App.Views;
 using TradingAgent.Data.Notifications;
 
 namespace TradingAgent.App.Shell;
@@ -27,14 +29,15 @@ internal static class PageShots
     private static readonly TimeSpan _settle = TimeSpan.FromMilliseconds(900);
 
     private static string? _folder;
+    private static string? _theme;
 
     /// <summary>True when the command line asked for pictures of the pages.</summary>
     public static bool IsRequested => _folder is not null;
 
     public static void Configure(string[] args)
     {
-        var index = Array.IndexOf(args, Argument);
-        _folder = index >= 0 && index + 1 < args.Length ? args[index + 1] : null;
+        _folder = GalleryWindow.OptionValue(args, Argument);
+        _theme = _folder is null ? null : GalleryWindow.OptionValue(args, "--theme");
         if (_folder is not null)
         {
             FrameDriver.IsInstant = true;
@@ -74,7 +77,36 @@ internal static class PageShots
         }
 
         await BellAsync(window, main, folder);
+        await ThemeChooserAsync(window, main, folder);
         exit();
+    }
+
+    /// <summary>
+    /// Makes this run show the theme given with <c>--theme &lt;id&gt;</c>, without saving it. Does nothing
+    /// without the option or outside the page pictures. An unknown id means Solar, as everywhere.
+    /// </summary>
+    public static void ApplyThemeOverride(AppearanceState appearance)
+    {
+        ArgumentNullException.ThrowIfNull(appearance);
+        if (_theme is not null)
+        {
+            appearance.OverridePreset(ThemePreset.ById(_theme));
+        }
+    }
+
+    /// <summary>A picture with the theme chooser of the header open, taken like the bell's.</summary>
+    private static async Task ThemeChooserAsync(Window window, MainViewModel main, string folder)
+    {
+        if (window.FindControl<Button>("ThemeButton") is not { Flyout: { } list } button)
+        {
+            return;
+        }
+
+        list.ShowAt(button);
+        await Task.Delay(_settle);
+        await Dispatcher.UIThread.InvokeAsync(() => { }, DispatcherPriority.Background);
+        Save(window, Path.Combine(folder, string.Create(CultureInfo.InvariantCulture, $"{main.Pages.Count + 2:00}-themes.png")));
+        list.Hide();
     }
 
     /// <summary>

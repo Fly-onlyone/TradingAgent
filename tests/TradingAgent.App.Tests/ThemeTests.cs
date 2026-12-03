@@ -3,6 +3,7 @@ using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Headless.XUnit;
 using Avalonia.Media;
+using Avalonia.Media.Immutable;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
 using TradingAgent.App.Controls;
@@ -16,12 +17,89 @@ namespace TradingAgent.App.Tests;
 public sealed partial class ThemeTests
 {
     [Fact]
-    public void The_four_presets_are_those_of_the_previous_ui_and_an_unknown_id_means_solar()
+    public void The_four_presets_keep_the_ids_of_the_previous_ui_and_an_unknown_id_means_solar()
     {
         Assert.Equal(["solar", "glacier", "jade", "eclipse"], ThemePreset.All.Select(preset => preset.Id));
         Assert.Same(ThemePreset.Eclipse, ThemePreset.ById("ECLIPSE"));
         Assert.Same(ThemePreset.Solar, ThemePreset.ById("a theme of a later version"));
         Assert.Same(ThemePreset.Solar, ThemePreset.ById(null));
+    }
+
+    [Theory]
+    [InlineData("solar")]
+    [InlineData("glacier")]
+    [InlineData("jade")]
+    [InlineData("eclipse")]
+    public void The_three_colours_of_a_theme_are_apart_and_secondary_and_accent_stay_clear_of_what_has_a_meaning(string id)
+    {
+        var preset = ThemePreset.ById(id);
+        (string Name, Color Color)[] brand = [("primary", preset.Primary.Main), ("secondary", preset.Secondary.Main), ("accent", preset.Accent.Main)];
+        (string Name, Color Color)[] meaning =
+        [
+            ("success", preset.Success.Main),
+            ("error", preset.Error.Main),
+            ("warning", preset.Warning.Main),
+            ("info", preset.Info.Main),
+            ("bullish", preset.Bullish),
+            ("bearish", preset.Bearish),
+        ];
+
+        for (var first = 0; first < brand.Length; first++)
+        {
+            for (var second = first + 1; second < brand.Length; second++)
+            {
+                var apart = HueDistance(brand[first].Color, brand[second].Color);
+                Assert.True(apart >= 30, $"{id}: {brand[first].Name} and {brand[second].Name} are {apart:0.0}° apart.");
+            }
+        }
+
+        // Primary is the theme's own colour and may lie near one of them; the other two may not, or
+        // a highlight would read as good or bad news.
+        foreach (var (name, color) in brand[1..])
+        {
+            foreach (var (meant, status) in meaning)
+            {
+                var apart = HueDistance(color, status);
+                Assert.True(apart >= 25, $"{id}: {name} is {apart:0.0}° from {meant}.");
+            }
+        }
+    }
+
+    [Theory]
+    [InlineData("solar")]
+    [InlineData("glacier")]
+    [InlineData("jade")]
+    [InlineData("eclipse")]
+    public void Text_on_secondary_and_on_accent_and_the_label_of_a_selected_tab_can_be_read(string id)
+    {
+        var preset = ThemePreset.ById(id);
+
+        Assert.True(Contrast(preset.Secondary.Contrast, preset.Secondary.Main) >= 4.5, $"{id}: text on secondary.");
+        Assert.True(Contrast(preset.Accent.Contrast, preset.Accent.Main) >= 4.5, $"{id}: text on accent.");
+        // The label of a selected tab is drawn in SecondaryLightBrush (Theme/Controls/Navigation.axaml).
+        Assert.True(Contrast(preset.Secondary.Light, preset.Paper) >= 4.5, $"{id}: the label of a selected tab.");
+    }
+
+    [Theory]
+    [InlineData("solar")]
+    [InlineData("glacier")]
+    [InlineData("jade")]
+    [InlineData("eclipse")]
+    public void The_flowing_line_loops_and_holds_the_three_colours_of_the_theme(string id)
+    {
+        var preset = ThemePreset.ById(id);
+
+        var stops = ThemeBuilder.AccentStops(preset);
+
+        Assert.Equal([0, 0.25, 0.5, 0.75, 1], stops.Select(stop => stop.Offset));
+        // The line flows: where it ends it starts again, so the two ends are one colour.
+        Assert.Equal(stops[0].Color, stops[^1].Color);
+        Assert.Equal(
+            [preset.Primary.Dark, preset.Primary.Main, preset.Secondary.Main, preset.Accent.Main, preset.Primary.Dark],
+            stops.Select(stop => stop.Color));
+        Assert.Equal(
+            stops.Select(stop => (stop.Offset, stop.Color)),
+            Assert.IsAssignableFrom<IReadOnlyList<ImmutableGradientStop>>(ThemeBuilder.Build(preset)["GradientAccentStops"]).Select(stop => (stop.Offset, stop.Color)));
     }
 
     [Fact]
@@ -242,6 +320,47 @@ public sealed partial class ThemeTests
         Assert.Equal(0, Grow.SecondsFor(0));
         Assert.True(Grow.SecondsFor(400) > Grow.SecondsFor(100));
         Assert.InRange(Grow.SecondsFor(200), 0.25, 0.3);
+    }
+
+    /// <summary>How far apart two colours are on the colour wheel, in degrees from 0 to 180.</summary>
+    private static double HueDistance(Color first, Color second)
+    {
+        var apart = Math.Abs(Hue(first) - Hue(second));
+        return Math.Min(apart, 360 - apart);
+    }
+
+    private static double Hue(Color color)
+    {
+        double red = color.R / 255.0, green = color.G / 255.0, blue = color.B / 255.0;
+        var max = Math.Max(red, Math.Max(green, blue));
+        var range = max - Math.Min(red, Math.Min(green, blue));
+        if (range == 0)
+        {
+            return 0;
+        }
+
+        var hue = max == red ? (green - blue) / range
+            : max == green ? 2 + ((blue - red) / range)
+            : 4 + ((red - green) / range);
+        return ((hue * 60) + 360) % 360;
+    }
+
+    /// <summary>The contrast ratio of WCAG 2: 1 for the same colour, 21 for black on white.</summary>
+    private static double Contrast(Color first, Color second)
+    {
+        var (light, dark) = (Luminance(first), Luminance(second));
+        return (Math.Max(light, dark) + 0.05) / (Math.Min(light, dark) + 0.05);
+    }
+
+    private static double Luminance(Color color)
+    {
+        static double Linear(byte channel)
+        {
+            var value = channel / 255.0;
+            return value <= 0.04045 ? value / 12.92 : Math.Pow((value + 0.055) / 1.055, 2.4);
+        }
+
+        return (0.2126 * Linear(color.R)) + (0.7152 * Linear(color.G)) + (0.0722 * Linear(color.B));
     }
 
     private static string RepositoryRoot()

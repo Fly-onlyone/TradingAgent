@@ -61,7 +61,7 @@
                       Tone="{Binding WinTone}"
                       Value="{Binding WinRate}"
                       Subtitle="{Binding WinLine}" />
-        <c:MetricTile Label="Total Trades" Kind="Trend"
+        <c:MetricTile Label="Total Trades" Kind="Trend" Tone="Accent"
                       Icon="{StaticResource IconShowChart}"
                       Value="{Binding TradeCount}"
                       Subtitle="{Binding AverageLine}" />

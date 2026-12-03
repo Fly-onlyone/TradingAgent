@@ -2,6 +2,8 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:c="using:TradingAgent.App.Controls"
         xmlns:fx="using:TradingAgent.App.Effects"
+        xmlns:vm="using:TradingAgent.App.ViewModels"
+        xmlns:v="using:TradingAgent.App.Views"
         x:Class="TradingAgent.App.Views.GalleryWindow"
         Title="Trading agent: component gallery"
         Width="1400" Height="900"
@@ -14,6 +16,132 @@
   <ScrollViewer>
     <Border x:Name="Page" Background="{DynamicResource BackgroundBrush}" Padding="24">
     <StackPanel Spacing="32">
+
+      <StackPanel Spacing="16">
+        <TextBlock Classes="overline secondary" Text="COLOUR ROLES" />
+        <WrapPanel>
+          <StackPanel Width="400" Spacing="6" Margin="0,0,24,16">
+            <TextBlock Classes="subtitle2" Text="Primary" />
+            <StackPanel Orientation="Horizontal" Spacing="8">
+              <Border Width="120" Height="56" CornerRadius="{DynamicResource RadiusBase}" Background="{DynamicResource PrimaryBrush}">
+                <TextBlock Classes="subtitle2" VerticalAlignment="Center" HorizontalAlignment="Center" Foreground="{DynamicResource PrimaryContrastBrush}" Text="Main" />
+              </Border>
+              <Border Width="120" Height="56" CornerRadius="{DynamicResource RadiusBase}" Background="{DynamicResource PrimaryLightBrush}" />
+              <Border Width="120" Height="56" CornerRadius="{DynamicResource RadiusBase}" Background="{DynamicResource PrimaryDarkBrush}" />
+            </StackPanel>
+            <TextBlock Classes="caption secondary" Text="Main, Light, Dark" />
+            <TextBlock Classes="caption secondary" TextWrapping="Wrap" Text="Actions and selection: buttons, the chosen item, focus." />
+          </StackPanel>
+          <StackPanel Width="400" Spacing="6" Margin="0,0,24,16">
+            <TextBlock Classes="subtitle2" Text="Secondary" />
+            <StackPanel Orientation="Horizontal" Spacing="8">
+              <Border Width="120" Height="56" CornerRadius="{DynamicResource RadiusBase}" Background="{DynamicResource SecondaryBrush}">
+                <TextBlock Classes="subtitle2" VerticalAlignment="Center" HorizontalAlignment="Center" Foreground="{DynamicResource SecondaryContrastBrush}" Text="Main" />
+              </Border>
+              <Border Width="120" Height="56" CornerRadius="{DynamicResource RadiusBase}" Background="{DynamicResource SecondaryLightBrush}" />
+              <Border Width="120" Height="56" CornerRadius="{DynamicResource RadiusBase}" Background="{DynamicResource SecondaryDarkBrush}" />
+            </StackPanel>
+            <TextBlock Classes="caption secondary" Text="Main, Light, Dark" />
+            <TextBlock Classes="caption secondary" TextWrapping="Wrap" Text="The agent and information: tabs, agent marks in chat, the quote edge." />
+          </StackPanel>
+          <StackPanel Width="400" Spacing="6" Margin="0,0,24,16">
+            <TextBlock Classes="subtitle2" Text="Accent" />
+            <StackPanel Orientation="Horizontal" Spacing="8">
+              <Border Width="120" Height="56" CornerRadius="{DynamicResource RadiusBase}" Background="{DynamicResource AccentBrush}">
+                <TextBlock Classes="subtitle2" VerticalAlignment="Center" HorizontalAlignment="Center" Foreground="{DynamicResource AccentContrastBrush}" Text="Main" />
+              </Border>
+              <Border Width="120" Height="56" CornerRadius="{DynamicResource RadiusBase}" Background="{DynamicResource AccentLightBrush}" />
+              <Border Width="120" Height="56" CornerRadius="{DynamicResource RadiusBase}" Background="{DynamicResource AccentDarkBrush}" />
+            </StackPanel>
+            <TextBlock Classes="caption secondary" Text="Main, Light, Dark" />
+            <TextBlock Classes="caption secondary" TextWrapping="Wrap" Text="Highlights: the bell badge, the headline metric tile." />
+            <!-- The two highlights as the app draws them: the badge needs unread messages to show there, the tile real figures. -->
+            <StackPanel Orientation="Horizontal" Spacing="24" Margin="0,8,0,0">
+              <Panel VerticalAlignment="Center" Margin="0,0,10,0">
+                <PathIcon Data="{StaticResource IconNotifications}" />
+                <Border MinWidth="20" Height="20" Padding="6,0" CornerRadius="10" Margin="0,-8,-10,0"
+                        HorizontalAlignment="Right" VerticalAlignment="Top"
+                        Background="{DynamicResource AccentBrush}">
+                  <TextBlock FontSize="12" FontWeight="Medium" Foreground="{DynamicResource AccentContrastBrush}"
+                             HorizontalAlignment="Center" VerticalAlignment="Center" Text="3" />
+                </Border>
+              </Panel>
+              <c:MetricTile Width="260" Label="Total Equity" Kind="Kpi" Tone="Accent"
+                            Icon="{StaticResource IconAutoGraph}"
+                            Value="12,345.67" Subtitle="Demo trading" />
+            </StackPanel>
+          </StackPanel>
+        </WrapPanel>
+
+        <StackPanel Spacing="6">
+          <StackPanel Orientation="Horizontal" Spacing="8">
+            <StackPanel Spacing="4">
+              <Border Width="120" Height="40" CornerRadius="{DynamicResource RadiusBase}" Background="{DynamicResource SuccessBrush}" />
+              <TextBlock Classes="caption secondary" Text="Success" />
+            </StackPanel>
+            <StackPanel Spacing="4">
+              <Border Width="120" Height="40" CornerRadius="{DynamicResource RadiusBase}" Background="{DynamicResource WarningBrush}" />
+              <TextBlock Classes="caption secondary" Text="Warning" />
+            </StackPanel>
+            <StackPanel Spacing="4">
+              <Border Width="120" Height="40" CornerRadius="{DynamicResource RadiusBase}" Background="{DynamicResource ErrorBrush}" />
+              <TextBlock Classes="caption secondary" Text="Error" />
+            </StackPanel>
+            <StackPanel Spacing="4">
+              <Border Width="120" Height="40" CornerRadius="{DynamicResource RadiusBase}" Background="{DynamicResource InfoBrush}" />
+              <TextBlock Classes="caption secondary" Text="Info" />
+            </StackPanel>
+            <StackPanel Spacing="4">
+              <Border Width="120" Height="40" CornerRadius="{DynamicResource RadiusBase}" Background="{DynamicResource BullishBrush}" />
+              <TextBlock Classes="caption secondary" Text="Bullish (up)" />
+            </StackPanel>
+            <StackPanel Spacing="4">
+              <Border Width="120" Height="40" CornerRadius="{DynamicResource RadiusBase}" Background="{DynamicResource BearishBrush}" />
+              <TextBlock Classes="caption secondary" Text="Bearish (down)" />
+            </StackPanel>
+          </StackPanel>
+          <TextBlock Classes="caption secondary" Text="Protected: status and direction keep their meaning in every theme and are never decoration." />
+        </StackPanel>
+
+        <StackPanel Width="900" HorizontalAlignment="Left" Spacing="6">
+          <Border Height="14" CornerRadius="{DynamicResource RadiusBase}" Background="{DynamicResource GradientThemeTileBrush}" />
+          <TextBlock Classes="caption secondary" Text="GradientThemeTileBrush: primary, secondary, accent." />
+          <Border Height="14" CornerRadius="{DynamicResource RadiusBase}" Background="{DynamicResource GradientPrimarySecondaryBrush}" />
+          <TextBlock Classes="caption secondary" Text="GradientPrimarySecondaryBrush: primary to secondary." />
+          <c:GradientFlow Height="4" Stops="{DynamicResource GradientAccentStops}" />
+          <TextBlock Classes="caption secondary" Text="GradientFlow with GradientAccentStops: the line on top of every card. It is twice as wide as its box and slides, so a still picture shows half of it." />
+        </StackPanel>
+
+        <StackPanel Spacing="6">
+          <StackPanel Orientation="Horizontal" Spacing="16">
+            <ItemsControl x:Name="TilesLarge">
+              <ItemsControl.ItemsPanel>
+                <ItemsPanelTemplate>
+                  <StackPanel Orientation="Horizontal" Spacing="12" />
+                </ItemsPanelTemplate>
+              </ItemsControl.ItemsPanel>
+              <ItemsControl.ItemTemplate>
+                <DataTemplate x:DataType="vm:ThemeChoiceViewModel">
+                  <v:ThemeTileView />
+                </DataTemplate>
+              </ItemsControl.ItemTemplate>
+            </ItemsControl>
+          </StackPanel>
+          <ItemsControl x:Name="TilesCompact">
+            <ItemsControl.ItemsPanel>
+              <ItemsPanelTemplate>
+                <StackPanel Orientation="Horizontal" Spacing="8" />
+              </ItemsPanelTemplate>
+            </ItemsControl.ItemsPanel>
+            <ItemsControl.ItemTemplate>
+              <DataTemplate x:DataType="vm:ThemeChoiceViewModel">
+                <v:ThemeTileView Classes="compact" />
+              </DataTemplate>
+            </ItemsControl.ItemTemplate>
+          </ItemsControl>
+          <TextBlock Classes="caption secondary" Text="Theme chooser tiles: Settings size above, header size below. The one in use has its edge." />
+        </StackPanel>
+      </StackPanel>
 
       <StackPanel Spacing="8">
         <TextBlock Classes="overline secondary" Text="TEXT" />

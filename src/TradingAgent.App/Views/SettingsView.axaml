@@ -3,6 +3,7 @@
              xmlns:vm="using:TradingAgent.App.ViewModels"
              xmlns:c="using:TradingAgent.App.Controls"
              xmlns:m="using:TradingAgent.App.Motion"
+             xmlns:v="using:TradingAgent.App.Views"
              x:Class="TradingAgent.App.Views.SettingsView"
              x:DataType="vm:SettingsViewModel">
 
@@ -241,25 +242,7 @@
                               AutomationProperties.Name="{Binding Label}"
                               Command="{Binding $parent[Window].((vm:MainViewModel)DataContext).Header.ChooseThemeCommand}"
                               CommandParameter="{Binding}">
-                        <Border Width="150" Padding="10" CornerRadius="{DynamicResource RadiusCard}" BorderThickness="1.5"
-                                Classes.active="{Binding IsActive}">
-                          <Border.Styles>
-                            <Style Selector="Border" x:DataType="vm:ThemeChoiceViewModel">
-                              <Setter Property="Background" Value="{Binding Tint}" />
-                              <Setter Property="BorderBrush" Value="Transparent" />
-                            </Style>
-                            <Style Selector="Border.active" x:DataType="vm:ThemeChoiceViewModel">
-                              <Setter Property="Background" Value="{Binding ActiveTint}" />
-                              <Setter Property="BorderBrush" Value="{Binding Accent}" />
-                            </Style>
-                          </Border.Styles>
-                          <StackPanel Spacing="8">
-                            <Border Height="48" CornerRadius="{DynamicResource RadiusCard}" Background="{Binding Preview}" ClipToBounds="True">
-                              <PathIcon Width="20" Height="20" Foreground="White" Data="{StaticResource IconCheck}" IsVisible="{Binding IsActive}" />
-                            </Border>
-                            <TextBlock Classes="caption medium" HorizontalAlignment="Center" Text="{Binding Label}" />
-                          </StackPanel>
-                        </Border>
+                        <v:ThemeTileView />
                       </Button>
                     </DataTemplate>
                   </ItemsControl.ItemTemplate>
