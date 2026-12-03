@@ -147,14 +147,17 @@ public sealed class MemoryRepository(Database database, TimeProvider time)
             "UPDATE agent_memories SET replaced_at = NULL, replaced_by = NULL WHERE id = $id AND replaced_at IS NOT NULL;",
             ("$id", id)) > 0;
 
-    /// <summary>The newest memories in use, of one category or of all. Expired and replaced ones are left out.</summary>
+    /// <summary>
+    /// The memories in use, of one category or of all, pinned ones first and then the newest. Expired and
+    /// replaced ones are left out.
+    /// </summary>
     public IReadOnlyList<Memory> List(string? category, int limit) =>
         database.Query(
             $"""
              SELECT {Columns} FROM agent_memories AS m
              WHERE ($category IS NULL OR m.category = $category)
                AND (m.expires_at IS NULL OR m.expires_at > $now) AND m.replaced_at IS NULL
-             ORDER BY m.updated_at DESC, m.seq DESC
+             ORDER BY m.pinned DESC, m.updated_at DESC, m.seq DESC
              LIMIT $limit;
              """,
             Read,

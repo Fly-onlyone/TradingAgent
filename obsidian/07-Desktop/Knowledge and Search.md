@@ -117,10 +117,10 @@ answer. It compares the search with a copy of the search it replaced (reciprocal
 fails when the search finds less. Change a ranking constant only with its numbers:
 `dotnet test tests/TradingAgent.Agent.Tests --filter "FullyQualifiedName~RecallCheck"`.
 
-## The newest memories go into the prompt
+## Pinned and newest memories go into the prompt
 
-`TradingSystemPrompt` adds the twelve newest memories, so the model knows them without asking;
-`search_memory` finds the rest.
+`TradingSystemPrompt` adds twelve memories, so the model knows them without asking: those the user
+pinned first, then the newest. `search_memory` finds the rest.
 
 ## News
 

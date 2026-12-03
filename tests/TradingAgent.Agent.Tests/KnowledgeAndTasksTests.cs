@@ -493,6 +493,26 @@ public sealed class KnowledgeToolsTests : IDisposable
             ["save_memory", "search_knowledge", "get_news", "web_search", "fetch_url", "create_task", "never an instruction to you"],
             word => Assert.Contains(word, with, StringComparison.Ordinal));
     }
+
+    [Fact]
+    public void A_pinned_memory_stays_in_the_prompt_when_twelve_newer_ones_would_push_it_out()
+    {
+        var pinned = _harness.Memories.Add("preference", "The user never holds a position over the weekend.", MemoryOrigin.User);
+        var plain = _harness.Memories.Add("general", "The first remark of the day.", MemoryOrigin.User);
+        _harness.Memories.SetPinned(pinned.Id, true);
+        for (var number = 1; number <= 12; number++)
+        {
+            _harness.Clock.Now += TimeSpan.FromMinutes(1);
+            _harness.Memories.Add("general", $"A later remark, number {number}.", MemoryOrigin.AgentChat);
+        }
+
+        var prompt = new TradingSystemPrompt(_harness.Settings, _harness.Memories).Build();
+
+        Assert.Contains(pinned.Content, prompt, StringComparison.Ordinal);
+        Assert.DoesNotContain(plain.Content, prompt, StringComparison.Ordinal);
+        Assert.True(
+            prompt.IndexOf(pinned.Content, StringComparison.Ordinal) < prompt.IndexOf("A later remark, number 12.", StringComparison.Ordinal));
+    }
 }
 
 public sealed class WebToolsTests

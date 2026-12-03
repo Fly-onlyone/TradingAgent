@@ -22,7 +22,7 @@ public sealed class AutomationNamesTests
         Check(new StrategiesView(), "The agent trades by this strategy", "Rating", "Rating notes", "Strategy to import", "New strategy name",
             "New strategy description", "New strategy rules");
         Check(new KnowledgeView(), "Search knowledge", "Embedding provider", "Embedding address", "Embedding model");
-        Check(new MemoryView(), "Search memories", "Category filter", "Category", "Memory text");
+        Check(new MemoryView(), "Search memories", "Category filter", "Category", "Memory text", "Pin or unpin the memory");
         Check(new NewsView(), "Search news", "Source name", "Feed address");
         Check(new SettingsView(), "Emergency stop", "Provider", "Sign-in", "Model", "Effort", "Largest position", "Default stop-loss",
             "Default take-profit", "Look for strategies on a schedule", "Hours between two searches", "Measure past signals on a schedule",
@@ -39,7 +39,7 @@ public sealed class AutomationNamesTests
         Words(new TasksView(), "Save", "Delete");
         Words(new StrategiesView(), "Save rating", "Delete strategy", "Have the agent read it", "Look for strategies now", "Add strategy");
         Words(new KnowledgeView(), "Embed now");
-        Words(new MemoryView(), "Add as new", "Save changes", "Delete");
+        Words(new MemoryView(), "Add as new", "Save changes", "Delete", "Pin or unpin the memory", "Restore");
         Words(new NewsView(), "Refresh", "Add source");
         Words(new SettingsView(), "Switch to live trading…", "Switch to demo trading", "Yes, switch to live trading", "Stay in demo", "Send a test email");
         Words(new AdminView(), "Refresh", "Check the file", "Compact", "Restore the chosen backup…", "Delete the chosen backup", "Call off the restore",
