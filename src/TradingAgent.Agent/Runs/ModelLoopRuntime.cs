@@ -56,7 +56,10 @@ public sealed class ModelLoopRuntime : IAgentRuntime
         ArgumentNullException.ThrowIfNull(recorder);
 
         var items = LoadTranscript(context);
-        Append(context.SessionId, items, [_client.UserItem(context.UserText)]);
+        // With the recalled block, and stored with it. The transcript is sent again on every later
+        // call; a turn that changed afterwards would break the provider's cache of all that follows it.
+        // So a memory deleted later stays in the model's history of old chats. The chat never shows it.
+        Append(context.SessionId, items, [_client.UserItem(context.ModelText)]);
 
         var systemPrompt = _systemPrompt.Build();
         for (var step = 0; step < MaxSteps; step++)

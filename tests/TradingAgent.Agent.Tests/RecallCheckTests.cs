@@ -4,6 +4,7 @@ using System.Text;
 using System.Text.Json;
 using Microsoft.Extensions.Logging.Abstractions;
 using TradingAgent.Agent.Knowledge;
+using TradingAgent.Agent.Memory;
 using TradingAgent.Core.Memory;
 using TradingAgent.Core.Settings;
 using TradingAgent.Data;
@@ -146,7 +147,9 @@ internal sealed class RecallScenario : IDisposable
 
         Embedders = new EmbedderResolver(_harness.Settings, _harness.Secrets, _http ?? new HttpClient(new NoNetwork()));
         _indexer = new EmbeddingIndexer(_harness.Index, Embedders, _harness.Settings, NullLogger<EmbeddingIndexer>.Instance);
-        BuiltIn = new BuiltInRetriever(new KnowledgeSearch(_harness.Index, Embedders, _harness.Clock, NullLogger<KnowledgeSearch>.Instance));
+        Search = new KnowledgeSearch(_harness.Index, Embedders, _harness.Clock, NullLogger<KnowledgeSearch>.Instance);
+        BuiltIn = new BuiltInRetriever(Search);
+        Provider = new BuiltInMemoryProvider(_harness.Memories, Search, _harness.Index);
         Today = new TodayRetriever(_harness.Index, Embedders);
     }
 
@@ -154,7 +157,12 @@ internal sealed class RecallScenario : IDisposable
 
     public EmbedderResolver Embedders { get; }
 
+    public KnowledgeSearch Search { get; }
+
     public IRecallRetriever BuiltIn { get; }
+
+    /// <summary>The memory provider over the same corpus and the same search, for the check of the recall bar.</summary>
+    public BuiltInMemoryProvider Provider { get; }
 
     public IRecallRetriever Today { get; }
 

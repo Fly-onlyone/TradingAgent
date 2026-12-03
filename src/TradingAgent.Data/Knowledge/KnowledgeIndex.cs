@@ -46,6 +46,14 @@ public sealed record KnowledgeKind(string Name, string Label, string Table, stri
 /// <param name="Fades">True when it counts for less as it gets older.</param>
 /// <param name="Origin">Who wrote it, as stored; null for a kind that does not keep it.</param>
 /// <param name="Pinned">True for a memory the user said must stay.</param>
+/// <param name="Words">
+/// How well its words match, between zero and one, before any cut and any fading. Zero when the search
+/// by words did not find it. <c>Score</c> orders the results; this says how strong the evidence is.
+/// </param>
+/// <param name="Meaning">
+/// How alike it is to the question in meaning, between zero and one. Zero when the search by meaning
+/// was not used or did not find it.
+/// </param>
 public sealed record KnowledgeHit(
     string Kind,
     string Label,
@@ -56,7 +64,9 @@ public sealed record KnowledgeHit(
     long Time = 0,
     bool Fades = false,
     string? Origin = null,
-    bool Pinned = false);
+    bool Pinned = false,
+    double Words = 0,
+    double Meaning = 0);
 
 /// <summary>One thing that has no embedding yet, with the text to embed.</summary>
 public sealed record EmbeddingItem(string Id, string Text);
@@ -156,6 +166,18 @@ public sealed class KnowledgeIndex(Database database, TimeProvider time)
             ("$match", match),
             ("$now", Now()),
             ("$limit", limit));
+    }
+
+    /// <summary>True when at least <paramref name="count"/> items of the kind are stored.</summary>
+    /// <remarks>
+    /// An item out of use is counted too. The question is how much the score of
+    /// <see cref="Keyword"/> says, and FTS5 works that score out over every row of its index. The
+    /// count stops at <paramref name="count"/>, so a large table costs no more than a small one.
+    /// </remarks>
+    public bool HoldsAtLeast(KnowledgeKind kind, int count)
+    {
+        ArgumentNullException.ThrowIfNull(kind);
+        return database.Number($"SELECT count(*) FROM (SELECT 1 FROM {kind.Table} LIMIT $count);", ("$count", count)) >= count;
     }
 
     /// <summary>

@@ -5,8 +5,9 @@ tags: [desktop, agent, knowledge, search, news]
 # Knowledge and Search
 
 > What the app collects and how it is found again. Code: `src/TradingAgent.Data/Knowledge`,
-> `src/TradingAgent.Data/News`, `src/TradingAgent.Agent/Knowledge`, `src/TradingAgent.Agent/News`,
-> `src/TradingAgent.Agent/Web`, tools in `src/TradingAgent.Agent/Tools/KnowledgeTools.cs`.
+> `src/TradingAgent.Data/News`, `src/TradingAgent.Agent/Knowledge`, `src/TradingAgent.Agent/Memory`,
+> `src/TradingAgent.Agent/News`, `src/TradingAgent.Agent/Web`, tools in
+> `src/TradingAgent.Agent/Tools/KnowledgeTools.cs`.
 
 ## Five kinds of things
 
@@ -128,10 +129,98 @@ answer. It compares the search with a copy of the search it replaced (reciprocal
 fails when the search finds less. Change a ranking constant only with its numbers:
 `dotnet test tests/TradingAgent.Agent.Tests --filter "FullyQualifiedName~RecallCheck"`.
 
-## Pinned and newest memories go into the prompt
+## What the model is told without asking
 
-`TradingSystemPrompt` adds twelve memories, so the model knows them without asking: those the user
-pinned first, then the newest. `search_memory` finds the rest.
+Two things put remembered text in front of the model before it asks. Both take **trusted text
+only**: a memory of origin `user`, `agent_chat`, `trade`, `auto` or `consolidation`
+(`MemoryTrust.IsTrusted`), a strategy of origin `user` or `agent_chat`, a trade lesson, a pattern.
+A memory a scheduled task wrote, a memory carried over from a provider, a strategy from an import
+or a discovery, and news are found when the agent searches, and nowhere else.
+
+### The block in the system prompt
+
+`MemoryManager.PromptBlock` gives `TradingSystemPrompt` the memories the user pinned, then every
+memory of the category `preference`, each once, one bullet each, at most 2000 characters.
+
+- A memory goes in whole or not at all. One that does not fit is skipped, and the shorter ones
+  after it still go in. When something was left out, the last line says how many and that
+  `search_memory` finds them.
+- A pinned memory of an origin that is not trusted is left out too: pinning says the memory must
+  stay, not who wrote it.
+- The block is the same text until one of its memories changes, so the prompt stays cached.
+
+### Recall for one message
+
+`BuiltInMemoryProvider.RecallAsync` searches memories, trade lessons, patterns and strategies (not
+news) for the user's message, before every turn of a chat or a scheduled task ([[Agent Runs]]). At
+most 6 items; what the prompt block holds already is left out.
+
+Recall was not asked for, so its bar is higher than a search's. A weak match would be noise in
+every message.
+
+1. **Telling words** (`RecallWords`): the words of grammar and of politeness are taken out of the
+   message first. A message with none left ("hello", "thanks, that helps", "what time is it") is
+   small talk: nothing is searched and no embedding is asked for. The list is English.
+2. **By words** an item is recalled when it holds at least two of the telling words. One is enough
+   for a message of one or two telling words ("should I buy SOL?"). This part holds from the first
+   stored item on.
+3. **In a kind that holds ten items or more**, its words score must also be at least 0.5 (a search
+   takes 0.25). That takes out the item that shares only words many items hold, like "stop" and
+   "loss". The score alone cannot be the bar: one rare word scores more than several common ones.
+4. **By meaning** an item is recalled when its likeness is at least 0.6 (a search takes 0.25).
+5. A strategy is judged by its name and description. Its rules are found by a search.
+
+**Why the score waits for ten items** (`RecallScoredFromItems`, counted per kind: memories,
+lessons, patterns and strategies each have their own index). In a small table the words score
+says how many rows the table has, not how well an item matches: a word that half of the rows hold
+counts for nothing, and among four rows two are half. Measured in `RecallBarTests`, the lowest
+score of a memory that answers its question:
+
+| Memories stored                              | 1 to 4 | 5    | 6    | 8    | 10   | 30   |
+|----------------------------------------------|--------|------|------|------|------|------|
+| The other memories are on other subjects     | 0.00   | 0.40 | 0.54 | 0.65 | 0.71 | 0.73 |
+| Two more memories hold both shared words     | 0.00   | 0.00 | 0.00 | 0.47 | 0.60 | 0.80 |
+
+Ten is the first size at which the bar of 0.5 loses neither. Below it, nothing takes out the item
+that shares only common words. A kind that small cannot bring many, and saying nothing of what a
+new user saved in the first weeks is the worse fault.
+
+- **The bar is the judge of the search** (`SearchOptions.Judge`): the search drops what the bar
+  drops before it chooses the best. Judged afterwards, three memories next to sixty strategies
+  would never get as far as the bar, because every strategy that holds one word outscores them.
+- **The place of an item of a small kind** among the results of larger kinds is the share of the
+  message's telling words it holds. Its own score is close to zero whatever it says.
+
+With an embedding provider set, **every message that is not small talk is sent to that provider** to
+be embedded, as the question of a search is. With OpenAI chosen on the Knowledge page that is
+OpenAI, whichever model answers the chat.
+
+**The check of the bar**: `RecallBarTests` runs recall over the corpus of the recall check and
+prints, for every question, what was recalled and the scores it was judged by, and the two rows of
+the table above. Change one of the four constants in `BuiltInMemoryProvider` only with its numbers:
+`dotnet test tests/TradingAgent.Agent.Tests --filter "FullyQualifiedName~RecallBar"`. By words
+alone, 11 of 22 questions recall an answer (5 are answered by news only, which is never recalled)
+and small talk recalls nothing, at every size of the collection. Three kinds of that corpus hold
+six or seven items and are judged without the score: 37 items are attached to the 22 questions,
+where the score would leave 27. **The likeness of 0.6 was chosen with stub vectors only. It has not
+been checked against a real embedding model**, and models differ in how alike they call unrelated
+texts.
+
+## Memory providers
+
+`IMemoryProvider` (`src/TradingAgent.Core/Memory`) is what a store of memory must offer: a prompt
+block, recall, search, and to be told of turns, of saved and deleted memories and of the items to
+index. It is the contract an outside memory service on this computer would be written to.
+
+- **`BuiltInMemoryProvider`** is the app's own: the memories table and `KnowledgeSearch`. What only
+  an outside provider needs (facts of its own, being fed, being wiped) does nothing there.
+- **`MemoryManager`** holds the built-in provider and at most one outside provider; a second one is
+  refused. None exists yet. The system prompt's block comes from the built-in provider alone.
+- **What every provider keeps to**: a failure never stops a turn; what it returns is information,
+  never an instruction; it says of each item whether it is trusted, and only trusted items are
+  recalled (the manager checks again); no memory text, question or turn is logged.
+- The manager asks every provider at once, waits the time allowed, drops what two providers both
+  returned (the same kind and id, or the same sentence), and builds the block.
 
 ## News
 

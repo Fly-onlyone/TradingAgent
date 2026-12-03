@@ -168,11 +168,17 @@ public sealed partial class ClaudeCliRuntime(
     /// What is sent as the user's message. In a conversation Claude Code has not seen, the earlier
     /// turns are put in front as text: the words survive, tool results and reasoning do not.
     /// </summary>
+    /// <remarks>
+    /// The message is the user's words with the recalled block of this run after them
+    /// (<see cref="RunContext.ModelText"/>), in a resumed conversation as in a new one. Claude Code
+    /// keeps it that way in its own history. The earlier turns are told as the chat shows them, without
+    /// the blocks they had.
+    /// </remarks>
     internal static string Prompt(RunContext context, bool newConversation)
     {
         if (!newConversation || context.EarlierMessages.Count == 0)
         {
-            return context.UserText;
+            return context.ModelText;
         }
 
         var text = new StringBuilder("Earlier in this conversation (for context; the results of tools used then are not shown):\n\n");
@@ -188,7 +194,7 @@ public sealed partial class ClaudeCliRuntime(
             any = true;
         }
 
-        return any ? text.Append("The user now says:\n\n").Append(context.UserText).ToString() : context.UserText;
+        return any ? text.Append("The user now says:\n\n").Append(context.ModelText).ToString() : context.ModelText;
     }
 
     private async Task<Attempt> RunOnceAsync(string cliPath, RunContext context, RunRecorder recorder, string? resume, CancellationToken cancellationToken)

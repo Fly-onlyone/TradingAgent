@@ -12,6 +12,7 @@ using Microsoft.Extensions.Logging;
 using TradingAgent.Agent.Atk;
 using TradingAgent.Agent.Cli;
 using TradingAgent.Agent.Knowledge;
+using TradingAgent.Agent.Memory;
 using TradingAgent.Agent.Models;
 using TradingAgent.Agent.News;
 using TradingAgent.Agent.Orders;
@@ -320,6 +321,12 @@ public sealed partial class ShellApp : Application
             new HttpClient { Timeout = _webTimeout }));
         services.AddSingleton<EmbeddingIndexer>();
         services.AddSingleton<KnowledgeSearch>();
+        // Memory for a run: the block of the system prompt and what is recalled for a message. The
+        // built-in provider is the only one; an outside provider would be added to the manager here.
+        services.AddSingleton<BuiltInMemoryProvider>();
+        services.AddSingleton(provider => new MemoryManager(
+            provider.GetRequiredService<BuiltInMemoryProvider>(),
+            provider.GetRequiredService<ILogger<MemoryManager>>()));
         services.AddSingleton(provider => new BraveSearchClient(
             new HttpClient { Timeout = _webTimeout },
             () => provider.GetRequiredService<ISecretStore>().Reveal(SecretNames.BraveSearchApiKey)));
