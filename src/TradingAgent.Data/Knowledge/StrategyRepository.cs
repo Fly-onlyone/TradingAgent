@@ -3,6 +3,26 @@ using TradingAgent.Core;
 
 namespace TradingAgent.Data.Knowledge;
 
+/// <summary>Who wrote a strategy.</summary>
+/// <remarks>
+/// An imported or discovered strategy was read from a page written by a stranger. The origin keeps that
+/// known after the session it came from is deleted.
+/// </remarks>
+public enum StrategyOrigin
+{
+    /// <summary>The user wrote it on the Strategies page.</summary>
+    User,
+
+    /// <summary>The agent saved it in a conversation or a task run.</summary>
+    AgentChat,
+
+    /// <summary>The agent read it from an address or a text the user gave.</summary>
+    Import,
+
+    /// <summary>The scheduled discovery found it on the web or in the news.</summary>
+    Discovery,
+}
+
 /// <summary>A trading strategy the app knows: what it is, its rules, and what the user thinks of it.</summary>
 public sealed record StrategyRecord
 {
@@ -31,6 +51,8 @@ public sealed record StrategyRecord
     /// <summary>True when the scheduled discovery found it, false when the user or a chat added it.</summary>
     public bool AutoDiscovered { get; init; }
 
+    public StrategyOrigin Origin { get; init; }
+
     /// <summary>The user's own rating, 1 to 5.</summary>
     public double? UserRating { get; init; }
 
@@ -52,7 +74,8 @@ public sealed record StrategyDraft(
     IReadOnlyList<string>? Symbols = null,
     string? SourceUrl = null,
     bool AutoDiscovered = false,
-    string? SourceSessionId = null);
+    string? SourceSessionId = null,
+    StrategyOrigin Origin = StrategyOrigin.User);
 
 /// <summary>
 /// The strategies. Each one is two rows: the knowledge the search reads (<c>strategy_knowledge</c>)
@@ -65,7 +88,7 @@ public sealed class StrategyRepository(Database database, TimeProvider time)
         """
         SELECT k.id, k.name, k.description, k.entry_rules, k.exit_rules, k.risk_params, k.timeframes, s.symbols,
                k.source_url, coalesce(s.is_active, 0), coalesce(s.auto_discovered, 0), k.user_rating, k.rating_notes,
-               k.created_at, k.updated_at
+               k.created_at, k.updated_at, k.origin
         FROM strategy_knowledge AS k
         LEFT JOIN strategies AS s ON s.knowledge_id = k.id
         """;
@@ -98,8 +121,8 @@ public sealed class StrategyRepository(Database database, TimeProvider time)
             knowledge.Transaction = transaction;
             knowledge.CommandText =
                 """
-                INSERT INTO strategy_knowledge (id, name, description, entry_rules, exit_rules, risk_params, timeframes, source_url, source_session_id, created_at, updated_at)
-                VALUES ($id, $name, $description, $entry, $exit, $risk, $timeframes, $url, $session, $now, $now);
+                INSERT INTO strategy_knowledge (id, name, description, entry_rules, exit_rules, risk_params, timeframes, source_url, source_session_id, origin, created_at, updated_at)
+                VALUES ($id, $name, $description, $entry, $exit, $risk, $timeframes, $url, $session, $origin, $now, $now);
                 """;
             DatabaseQueries.Bind(
                 knowledge,
@@ -113,6 +136,7 @@ public sealed class StrategyRepository(Database database, TimeProvider time)
                     ("$timeframes", timeframes),
                     ("$url", draft.SourceUrl),
                     ("$session", draft.SourceSessionId),
+                    ("$origin", OriginName(draft.AutoDiscovered ? StrategyOrigin.Discovery : draft.Origin)),
                     ("$now", now.ToUnixTimeMilliseconds()),
                 ]);
             knowledge.ExecuteNonQuery();
@@ -189,10 +213,34 @@ public sealed class StrategyRepository(Database database, TimeProvider time)
             ("$now", time.GetUtcNow().ToUnixTimeMilliseconds())) > 0;
 
     /// <summary>Marks the strategies saved in one session as found by the scheduled discovery. Returns how many.</summary>
-    public int MarkDiscovered(string sessionId) =>
+    public int MarkDiscovered(string sessionId)
+    {
+        // Two commands, not one: a command with two statements returns the sum of both counts.
         database.Execute(
+            "UPDATE strategy_knowledge SET origin = 'discovery' WHERE source_session_id = $session;",
+            ("$session", sessionId));
+        return database.Execute(
             "UPDATE strategies SET auto_discovered = 1 WHERE knowledge_id IN (SELECT id FROM strategy_knowledge WHERE source_session_id = $session);",
             ("$session", sessionId));
+    }
+
+    private static string OriginName(StrategyOrigin origin) => origin switch
+    {
+        StrategyOrigin.User => "user",
+        StrategyOrigin.AgentChat => "agent_chat",
+        StrategyOrigin.Import => "import",
+        StrategyOrigin.Discovery => "discovery",
+        _ => throw new ArgumentOutOfRangeException(nameof(origin), origin, null),
+    };
+
+    private static StrategyOrigin ParseOrigin(string name) => name switch
+    {
+        "user" => StrategyOrigin.User,
+        "agent_chat" => StrategyOrigin.AgentChat,
+        "import" => StrategyOrigin.Import,
+        "discovery" => StrategyOrigin.Discovery,
+        _ => throw new FormatException($"Unknown strategy origin '{name}'."),
+    };
 
     private static StrategyRecord Read(SqliteDataReader reader) => new()
     {
@@ -211,5 +259,6 @@ public sealed class StrategyRepository(Database database, TimeProvider time)
         RatingNotes = reader.Text(12),
         CreatedAt = reader.GetInt64(13),
         UpdatedAt = reader.GetInt64(14),
+        Origin = ParseOrigin(reader.GetString(15)),
     };
 }

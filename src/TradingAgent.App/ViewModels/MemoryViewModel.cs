@@ -2,6 +2,7 @@ using System.Collections.ObjectModel;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using TradingAgent.Agent.Knowledge;
+using TradingAgent.Core.Memory;
 using TradingAgent.Data.Knowledge;
 
 namespace TradingAgent.App.ViewModels;
@@ -65,13 +66,28 @@ internal sealed partial class MemoryViewModel : PageViewModel
     [ObservableProperty]
     public partial string Count { get; set; } = string.Empty;
 
+    /// <summary>Why the last text was not stored. Empty when it was.</summary>
+    [ObservableProperty]
+    public partial string Message { get; set; } = string.Empty;
+
     public override void Activate() => Reload();
 
     /// <summary>Saves the form as a new memory.</summary>
     [RelayCommand(CanExecute = nameof(HasContent))]
     public void Add()
     {
-        _memories.Add(Category, Content);
+        try
+        {
+            _memories.Add(Category, Content, MemoryOrigin.User);
+        }
+        catch (MemoryRefusedException ex)
+        {
+            // The form keeps the text, so that it can be corrected.
+            Message = ex.Message;
+            return;
+        }
+
+        Message = string.Empty;
         _indexer.Request();
         Content = string.Empty;
         Selected = null;
@@ -84,7 +100,17 @@ internal sealed partial class MemoryViewModel : PageViewModel
     {
         if (Selected is { } item)
         {
-            _memories.Update(item.Source.Id, Category, Content);
+            try
+            {
+                _memories.Update(item.Source.Id, Category, Content);
+            }
+            catch (MemoryRefusedException ex)
+            {
+                Message = ex.Message;
+                return;
+            }
+
+            Message = string.Empty;
             _indexer.Request();
             Reload();
         }
@@ -98,6 +124,7 @@ internal sealed partial class MemoryViewModel : PageViewModel
             _memories.Delete(item.Source.Id);
             Selected = null;
             Content = string.Empty;
+            Message = string.Empty;
             Reload();
         }
     }

@@ -11,14 +11,24 @@ public sealed class AgentSessionRepository(Database database, TimeProvider time)
         """
         id, session_kind, title, description, sdk_session_id, provider, auth_mode, active_pending_question,
         total_messages, user_messages, assistant_messages, total_tokens, is_active, started_at, ended_at,
-        last_message_at
+        last_message_at, purpose
         """;
 
+    /// <summary>Starts a session.</summary>
+    /// <param name="kind">What started it.</param>
+    /// <param name="title">The name the chat list shows.</param>
+    /// <param name="provider">The model provider its transcript belongs to, when known already.</param>
+    /// <param name="authMode">The sign-in mode its transcript belongs to, when known already.</param>
+    /// <param name="purpose">
+    /// What it does. It is set here and never changed, because tools decide by it what the session may
+    /// write: an import stays an import when the user goes on talking in it.
+    /// </param>
     public AgentSession Create(
         SessionKind kind = SessionKind.Chat,
         string? title = null,
         string? provider = null,
-        string? authMode = null)
+        string? authMode = null,
+        SessionPurpose purpose = SessionPurpose.Chat)
     {
         var now = time.GetUtcNow();
         var id = Ids.NewId(now);
@@ -26,11 +36,12 @@ public sealed class AgentSessionRepository(Database database, TimeProvider time)
         using var command = connection.CreateCommand();
         command.CommandText =
             """
-            INSERT INTO agent_sessions (id, session_kind, title, provider, auth_mode, started_at)
-            VALUES ($id, $kind, $title, $provider, $auth_mode, $now);
+            INSERT INTO agent_sessions (id, session_kind, purpose, title, provider, auth_mode, started_at)
+            VALUES ($id, $kind, $purpose, $title, $provider, $auth_mode, $now);
             """;
         command.Parameters.AddWithValue("$id", id);
         command.Parameters.AddWithValue("$kind", AgentWire.Name(kind));
+        command.Parameters.AddWithValue("$purpose", AgentWire.Name(purpose));
         command.Parameters.AddWithValue("$title", (object?)title ?? DBNull.Value);
         command.Parameters.AddWithValue("$provider", (object?)provider ?? DBNull.Value);
         command.Parameters.AddWithValue("$auth_mode", (object?)authMode ?? DBNull.Value);
@@ -41,6 +52,7 @@ public sealed class AgentSessionRepository(Database database, TimeProvider time)
         {
             Id = id,
             Kind = kind,
+            Purpose = purpose,
             Title = title,
             Provider = provider,
             AuthMode = authMode,
@@ -164,6 +176,7 @@ public sealed class AgentSessionRepository(Database database, TimeProvider time)
         StartedAt = reader.GetInt64(13),
         EndedAt = reader.IsDBNull(14) ? null : reader.GetInt64(14),
         LastMessageAt = reader.IsDBNull(15) ? null : reader.GetInt64(15),
+        Purpose = AgentWire.ParseSessionPurpose(reader.GetString(16)),
     };
 
     private bool Update(string sql, string id, params (string Name, object? Value)[] parameters)

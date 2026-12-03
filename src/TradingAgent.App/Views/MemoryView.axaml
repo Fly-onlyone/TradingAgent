@@ -62,6 +62,8 @@
             <Button Classes="outlined" Margin="0,0,8,8" Content="Save changes" Command="{Binding SaveCommand}" />
             <Button Classes="outlined error" Margin="0,0,0,8" Content="Delete" Command="{Binding DeleteCommand}" />
           </WrapPanel>
+          <c:Alert Severity="Warning" Content="{Binding Message}"
+                   IsVisible="{Binding Message, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
         </StackPanel>
       </c:Card>
     </Grid>

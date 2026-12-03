@@ -17,7 +17,7 @@ public sealed class SchemaTests
         [
             "agent_decisions", "agent_memories", "agent_session_messages", "agent_sessions", "agent_tasks",
             "agent_tool_calls", "agent_transcript", "credibility_events", "logs", "meta", "news_article_assets", "news_articles",
-            "news_sources", "notifications", "orders", "secrets", "settings", "strategies",
+            "news_sources", "notifications", "orders", "search_chunks", "secrets", "settings", "strategies",
             "strategy_discovery_cycles", "strategy_knowledge", "trade_lessons", "trading_patterns", "vectors",
         ];
 
@@ -76,6 +76,97 @@ public sealed class SchemaTests
 
         Assert.Null(Search(temp, "breakout"));
         Assert.Equal(0, temp.Scalar<long>("SELECT count(*) FROM vectors;"));
+    }
+
+    [Fact]
+    public void A_changed_text_drops_the_embedding_and_an_unchanged_one_keeps_it()
+    {
+        using var temp = new TempDatabase();
+        var lesson = Ids.NewId();
+        var memory = Ids.NewId();
+        temp.Execute(
+            """
+            INSERT INTO trade_lessons (id, outcome, profit_pct, lesson_summary, market_context, symbol, side, entry_price, exit_price, created_at)
+            VALUES ($lesson, 'loss', -2.5, 'Entered before the retest.', '{}', 'BTC-USDT', 'buy', 100, 97.5, $now);
+            INSERT INTO agent_memories (id, category, content, tags, created_at, updated_at)
+            VALUES ($memory, 'general', 'The user trades spot only.', '["spot"]', $now, $now);
+            INSERT INTO vectors (kind, item_id, embedder, hash, dim, data, updated_at) VALUES
+                ('trade_lesson', $lesson, 'test', 'h', 1, x'00000000', $now),
+                ('agent_memory', $memory, 'test', 'h', 1, x'00000000', $now);
+            """,
+            ("$lesson", lesson),
+            ("$memory", memory),
+            ("$now", Now));
+
+        // Columns the search does not read, and the same text written again: the vectors still stand.
+        temp.Execute("UPDATE trade_lessons SET profit_amount = -25, lesson_summary = lesson_summary WHERE id = $id;", ("$id", lesson));
+        temp.Execute("UPDATE agent_memories SET pinned = 1, content = content, updated_at = $now + 1 WHERE id = $id;", ("$id", memory), ("$now", Now));
+        Assert.Equal(2, temp.Scalar<long>("SELECT count(*) FROM vectors;"));
+
+        temp.Execute("UPDATE trade_lessons SET lesson_summary = 'Wait for the retest.' WHERE id = $id;", ("$id", lesson));
+        Assert.Equal("agent_memory", temp.Scalar<string>("SELECT group_concat(kind) FROM vectors;"));
+
+        // For a memory the tags and the category are searched too.
+        temp.Execute("UPDATE agent_memories SET tags = '[\"spot\",\"rules\"]' WHERE id = $id;", ("$id", memory));
+        Assert.Equal(0, temp.Scalar<long>("SELECT count(*) FROM vectors;"));
+    }
+
+    [Fact]
+    public void The_pieces_of_a_strategy_are_searched_and_go_when_its_text_changes_or_it_is_deleted()
+    {
+        using var temp = new TempDatabase();
+        var id = Ids.NewId();
+        temp.Execute(
+            """
+            INSERT INTO strategy_knowledge (id, name, description, entry_rules, exit_rules, risk_params, created_at, updated_at)
+            VALUES ($id, 'Range breakout', 'Buy the breakout above resistance', '{}', '{}', '{}', $now, $now);
+            """,
+            ("$id", id),
+            ("$now", Now));
+        InsertChunk(temp, id, 0, "Enter when the candle closes above the range high.");
+        InsertChunk(temp, id, 1, "Leave when price falls back under the range midpoint.");
+
+        Assert.Equal(1, SearchChunks(temp, "midpoint"));
+        temp.Execute("UPDATE search_chunks SET text = 'Leave at twice the risk.' WHERE item_id = $id AND position = 1;", ("$id", id));
+        Assert.Equal(0, SearchChunks(temp, "midpoint"));
+        Assert.Equal(1, SearchChunks(temp, "twice"));
+
+        // One piece per position, and only of a kind the table knows.
+        Assert.Contains("UNIQUE", Assert.Throws<SqliteException>(() => InsertChunk(temp, id, 1, "Again.")).Message, StringComparison.Ordinal);
+        Assert.Contains("CHECK", Assert.Throws<SqliteException>(() => InsertChunk(temp, id, 0, "A memory.", "agent_memory")).Message, StringComparison.Ordinal);
+
+        // The pieces were cut from the old text: a new text leaves none behind.
+        temp.Execute("UPDATE strategy_knowledge SET description = 'Fade the move back into the range' WHERE id = $id;", ("$id", id));
+        Assert.Equal(0, temp.Scalar<long>("SELECT count(*) FROM search_chunks;"));
+        Assert.Equal(0, SearchChunks(temp, "twice"));
+
+        InsertChunk(temp, id, 0, "Sell the upper band.");
+        temp.Execute("DELETE FROM strategy_knowledge WHERE id = $id;", ("$id", id));
+        Assert.Equal(0, temp.Scalar<long>("SELECT count(*) FROM search_chunks;"));
+        Assert.Equal(0, SearchChunks(temp, "band"));
+    }
+
+    [Theory]
+    [InlineData("agent_sessions", "purpose", "'haunted'")]
+    [InlineData("agent_memories", "origin", "'stranger'")]
+    [InlineData("agent_memories", "pinned", "2")]
+    [InlineData("strategy_knowledge", "origin", "'task'")]
+    public void A_value_the_new_columns_do_not_know_is_refused(string table, string column, string value)
+    {
+        using var temp = new TempDatabase();
+        temp.Execute(
+            """
+            INSERT INTO agent_sessions (id, started_at) VALUES ('aaaaaaaaaaaaaaaaaaaaaaaa', $now);
+            INSERT INTO agent_memories (id, category, content, created_at, updated_at) VALUES ('bbbbbbbbbbbbbbbbbbbbbbbb', 'general', 'A fact.', $now, $now);
+            INSERT INTO strategy_knowledge (id, name, description, entry_rules, exit_rules, risk_params, created_at, updated_at)
+            VALUES ('cccccccccccccccccccccccc', 'Breakout', 'Buy it.', '{}', '{}', '{}', $now, $now);
+            """,
+            ("$now", Now));
+
+        // The names come from the test's own data, never from input.
+        var error = Assert.Throws<SqliteException>(() => temp.Execute($"UPDATE {table} SET {column} = {value};"));
+
+        Assert.Contains("CHECK", error.Message, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -194,6 +285,17 @@ public sealed class SchemaTests
             WHERE strategy_knowledge_fts MATCH $term;
             """,
             ("$term", term));
+
+    private static long SearchChunks(TempDatabase temp, string term) =>
+        temp.Scalar<long>("SELECT count(*) FROM search_chunks_fts WHERE search_chunks_fts MATCH $term;", ("$term", term));
+
+    private static void InsertChunk(TempDatabase temp, string itemId, int position, string text, string kind = "strategy_knowledge") =>
+        temp.Execute(
+            "INSERT INTO search_chunks (kind, item_id, position, text, source_hash) VALUES ($kind, $item, $position, $text, 'h');",
+            ("$kind", kind),
+            ("$item", itemId),
+            ("$position", position),
+            ("$text", text));
 
     private static void InsertMessage(TempDatabase temp, string id, string sessionId) =>
         temp.Execute(

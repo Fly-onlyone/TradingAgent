@@ -4,6 +4,7 @@ using TradingAgent.Agent.Orders;
 using TradingAgent.App.Controls;
 using TradingAgent.App.ViewModels;
 using TradingAgent.Core;
+using TradingAgent.Core.Memory;
 using TradingAgent.Core.Settings;
 using TradingAgent.Core.Shell;
 using TradingAgent.Core.Tasks;
@@ -242,7 +243,7 @@ public sealed class TradingPagesTests : IDisposable
             new LogEntry(1000, LogLevel.Warning, "TradingAgent.Agent.Atk.AtkService", "The trade kit stopped.", null),
             new LogEntry(2000, LogLevel.Error, "TradingAgent.Agent.Runs.AgentRunner", "The run failed.", "System.InvalidOperationException: boom"),
         ]);
-        _pages.Memories.Add("general", "To be deleted.");
+        _pages.Memories.Add("general", "To be deleted.", MemoryOrigin.AgentChat);
         var page = new AdminViewModel(admin, _pages.Agent.Database, action => action());
 
         Assert.Equal(["AgentRunner", "AtkService"], page.Logs.Select(log => log.Logger));

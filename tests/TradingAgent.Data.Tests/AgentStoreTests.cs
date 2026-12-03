@@ -2,6 +2,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 using TradingAgent.Core.Agent;
 using TradingAgent.Core.Settings;
 using TradingAgent.Data.Agent;
+using TradingAgent.Data.Knowledge;
 using TradingAgent.Data.Logging;
 using Xunit;
 
@@ -420,7 +421,7 @@ public sealed class AgentStoreTests
         public SqliteSettingsStore Settings { get; }
 
         public RetentionService NewRetention() =>
-            new(new LogRepository(Temp.Database), Sessions, Settings, Time, NullLogger<RetentionService>.Instance);
+            new(new LogRepository(Temp.Database), Sessions, new MemoryRepository(Temp.Database, Time), Settings, Time, NullLogger<RetentionService>.Instance);
 
         public void Dispose() => Temp.Dispose();
     }

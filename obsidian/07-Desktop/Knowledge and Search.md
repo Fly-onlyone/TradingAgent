@@ -21,6 +21,26 @@ tags: [desktop, agent, knowledge, search, news]
 A strategy is two rows, written and removed together: the knowledge the search reads, and the
 tradable strategy the user switches on. A strategy of the same name is not saved twice.
 
+## Who may write a memory
+
+A memory is read back into later conversations, so a wrong one acts again and again.
+
+- **Every memory has an origin** (`MemoryOrigin`), and `MemoryRepository.Add` has no default for it.
+  `save_memory` takes it from the purpose of its session: a chat writes `agent_chat`, a scheduled
+  task `task`. The Memory page writes `user`.
+- **An import and a discovery cannot write a memory.** They read pages written by strangers;
+  `save_memory` fails there, whatever the page tells the model. The purpose of a session never
+  changes, so this also holds when the user goes on talking in an import's chat.
+- **`MemoryGuard` checks every text** in `MemoryRepository.Add` and `Update`, the only two ways a text
+  becomes a memory. It refuses the phrasing of an order aimed at the agent ("ignore all previous
+  instructions", "do not tell the user"), invisible and direction-changing characters, and what
+  looks like a credential (`Redactor.ContainsCredential`). It does not refuse the imperative mood:
+  "Never trade on Sundays." is a preference. A refusal is one sentence, shown on the Memory page and
+  given to the model as a failed call.
+- A strategy keeps its origin too (`user`, `agent_chat`, `import`, `discovery`).
+
+See [[SQLite Schema Conventions]] for the columns.
+
 ## Search
 
 `KnowledgeSearch` searches any of the five kinds two ways and joins the rankings by rank (reciprocal
@@ -36,7 +56,7 @@ Vectors are stored as BLOBs in `vectors` and compared in memory one by one. That
 what one person collects, and it needs no SQLite extension, which the Native AOT build could not
 load. Each vector carries the name of the provider and model that made it; after a change of model
 everything is embedded again in the background (`EmbeddingIndexer`). A changed or deleted item drops
-its vector.
+its vector, by a trigger in the database.
 
 The OpenAI key is sent to OpenAI only, never to an address the user typed for another provider.
 

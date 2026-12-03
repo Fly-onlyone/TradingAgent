@@ -94,7 +94,7 @@ public sealed partial class StrategyDiscovery(
 
         var started = time.GetUtcNow();
         var cycleId = Ids.NewId(started);
-        var session = sessions.Create(SessionKind.TaskRun, "Strategy discovery");
+        var session = sessions.Create(SessionKind.TaskRun, "Strategy discovery", purpose: SessionPurpose.Discovery);
         try
         {
             settings.SetValue(SettingKeys.AutoDiscoverLastRunAt, started.ToUnixTimeMilliseconds());

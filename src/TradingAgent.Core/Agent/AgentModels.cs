@@ -13,6 +13,33 @@ public enum SessionKind
     Subagent,
 }
 
+/// <summary>What a session does. Decides what its tools may write.</summary>
+/// <remarks>
+/// <see cref="SessionKind"/> says what started a session, which is not enough: an import is a chat and
+/// a discovery is a task run, and both read text written by strangers. A tool that keeps text for
+/// later conversations asks the purpose, so that such a run cannot plant a memory.
+/// </remarks>
+public enum SessionPurpose
+{
+    /// <summary>The user talks with the agent.</summary>
+    Chat,
+
+    /// <summary>A scheduled task of the user's ran.</summary>
+    Task,
+
+    /// <summary>The agent looked for strategies in the news and on the web.</summary>
+    Discovery,
+
+    /// <summary>The agent read one strategy from an address or a text the user gave.</summary>
+    Import,
+
+    /// <summary>The agent wrote memories from what happened, with nobody watching.</summary>
+    Memory,
+
+    /// <summary>The agent merged and replaced memories, with nobody watching.</summary>
+    Consolidation,
+}
+
 public enum MessageRole
 {
     User,
@@ -59,6 +86,8 @@ public sealed record AgentSession
     public required string Id { get; init; }
 
     public SessionKind Kind { get; init; }
+
+    public SessionPurpose Purpose { get; init; }
 
     public string? Title { get; init; }
 
@@ -180,6 +209,17 @@ public static class AgentWire
         _ => throw new ArgumentOutOfRangeException(nameof(kind), kind, null),
     };
 
+    public static string Name(SessionPurpose purpose) => purpose switch
+    {
+        SessionPurpose.Chat => "chat",
+        SessionPurpose.Task => "task",
+        SessionPurpose.Discovery => "discovery",
+        SessionPurpose.Import => "import",
+        SessionPurpose.Memory => "memory",
+        SessionPurpose.Consolidation => "consolidation",
+        _ => throw new ArgumentOutOfRangeException(nameof(purpose), purpose, null),
+    };
+
     public static string Name(MessageRole role) => role switch
     {
         MessageRole.User => "user",
@@ -212,6 +252,17 @@ public static class AgentWire
         "task_run" => SessionKind.TaskRun,
         "subagent" => SessionKind.Subagent,
         _ => throw new FormatException($"Unknown session kind '{name}'."),
+    };
+
+    public static SessionPurpose ParseSessionPurpose(string name) => name switch
+    {
+        "chat" => SessionPurpose.Chat,
+        "task" => SessionPurpose.Task,
+        "discovery" => SessionPurpose.Discovery,
+        "import" => SessionPurpose.Import,
+        "memory" => SessionPurpose.Memory,
+        "consolidation" => SessionPurpose.Consolidation,
+        _ => throw new FormatException($"Unknown session purpose '{name}'."),
     };
 
     public static MessageRole ParseMessageRole(string name) => name switch

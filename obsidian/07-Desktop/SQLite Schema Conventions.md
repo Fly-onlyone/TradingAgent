@@ -5,8 +5,9 @@ tags: [desktop, data]
 # SQLite Schema Conventions
 
 > One SQLite file replaces 25 MongoDB collections. The schema is created by the numbered scripts in
-> `src/TradingAgent.Data/Migrations/`: `0001_initial.sql` (everything) and `0002_agent_core.sql`
-> (run state of replies and tool calls, the provider transcript).
+> `src/TradingAgent.Data/Migrations/`: `0001_initial.sql` (everything), `0002_agent_core.sql`
+> (run state of replies and tool calls, the provider transcript) and
+> `0003_memory_origin_and_search.sql` (who wrote what, and the search changes below).
 
 ## Conventions
 
@@ -24,7 +25,7 @@ The id width is part of a contract: OKX client order ids are `s<24hex-session>-<
 
 ## Tables
 
-- **Infrastructure**: `settings`, `secrets`, `meta`, `logs`, `vectors`.
+- **Infrastructure**: `settings`, `secrets`, `meta`, `logs`, `vectors`, `search_chunks`.
 - **Agent**: `agent_sessions`, `agent_session_messages`, `agent_tool_calls`, `agent_transcript`,
   `agent_tasks`, `agent_decisions`, `agent_memories`, `notifications`.
 - **Trading**: `orders`, `strategies`, `strategy_knowledge`, `strategy_discovery_cycles`,
@@ -42,15 +43,44 @@ never rebuilt from the display tables, because providers require earlier items t
 unchanged. Work that was `running` when the app stopped is marked `failed` at the next start
 (`AgentStartupReconciler`).
 
+## Who wrote what
+
+Text that came from a web page must stay distinguishable from text the user typed, also after the
+session it was written in is deleted. Three columns say it:
+
+| Column | Values | Says |
+|---|---|---|
+| `agent_sessions.purpose` | `chat`, `task`, `discovery`, `import`, `memory`, `consolidation` | what the session does. `session_kind` only says what started it: an import is a `chat`, a discovery is a `task_run` |
+| `agent_memories.origin` | `user`, `agent_chat`, `trade`, `auto`, `provider`, `task`, `consolidation` | who wrote the memory |
+| `strategy_knowledge.origin` | `user`, `agent_chat`, `import`, `discovery` | who wrote the strategy |
+
+- The purpose is set when the session is created and never changed. `save_memory` decides by it:
+  a discovery or an import cannot write a memory.
+- A memory also has `pinned` (the user said it must stay) and `replaced_at` / `replaced_by`: a
+  replaced memory is out of every list and search, can be restored, and is deleted 30 days later.
+- `agent_memories.source` is the older, coarser column. It stays in the table and is not read.
+- Rows from before script 3 were filled in from what was known: the discovery cycles, the session
+  kind, the title "Import a strategy", `strategies.auto_discovered`. A memory without a session
+  counts as the user's, which is also what a memory becomes when its session is deleted.
+
 ## Search
 
 - **Keyword search**: five external-content FTS5 tables (`strategy_knowledge_fts`,
   `trade_lessons_fts`, `trading_patterns_fts`, `news_articles_fts`, `agent_memories_fts`) kept in
   step by insert, update and delete triggers. Their source tables have an `INTEGER PRIMARY KEY seq`
-  next to `id`, because FTS5 needs a stable integer row id.
+  next to `id`, because FTS5 needs a stable integer row id. The memory index reads `content`, `tags`
+  and `category`, so a memory is found by a tag its text never says.
 - **Vector search**: `vectors` holds one embedding per item as a BLOB (little-endian float32,
   L2-normalized), keyed by `(kind, item_id)`, with the embedder name and a hash so a model change is
   detected. Search is a brute-force scan.
+- **Stale vectors**: a `<table>_text_changed` trigger on each of the five tables deletes the item's
+  vector when a column its full-text index reads gets a different value; a delete trigger does the
+  same when the item goes. No repository has to remember it. Writing the same text again keeps the
+  vector.
+- **Pieces of a long text**: `search_chunks` (`kind`, `item_id`, `position`, `text`, `source_hash`,
+  and `embedder` / `dim` / `data` once embedded) with its own index `search_chunks_fts`. Only
+  `strategy_knowledge` is a kind so far. The pieces of a strategy go when its name or description
+  changes or it is deleted. Nothing reads or writes the table yet.
 
 ## Migrations
 
@@ -63,7 +93,12 @@ unchanged. Work that was `running` when the app stopped is marked `failed` at th
 ## Gotchas
 
 - **Never edit a migration that has shipped.** Add the next numbered script.
-- SQLite has no TTL indexes. Expiry is done by `RetentionService`.
+- SQLite has no TTL indexes. Expiry is done by `RetentionService`: old log rows, sessions past the
+  user's retention period, memories past `expires_at`, memories replaced more than 30 days ago.
+- An FTS5 table cannot gain a column. To index one more, drop the table and its triggers, create
+  them again and run `INSERT INTO <fts> (<fts>) VALUES ('rebuild')`, as script 3 does for memories.
+- `ExecuteNonQuery` on a command with two statements returns the sum of both counts. Use two
+  commands when the count of one matters.
 - Repositories exist only for what the skeleton uses (`settings`, `secrets`, `logs`). Each feature
   slice adds the repositories for its tables. Data access is hand-written ADO.NET
   (`Microsoft.Data.Sqlite`): no EF Core, no Dapper, because of Native AOT.

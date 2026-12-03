@@ -3,7 +3,10 @@ using System.Text.Json;
 using TradingAgent.Agent.Knowledge;
 using TradingAgent.Agent.Models;
 using TradingAgent.Agent.Web;
+using TradingAgent.Core.Agent;
+using TradingAgent.Core.Memory;
 using TradingAgent.Core.Tasks;
+using TradingAgent.Data.Agent;
 using TradingAgent.Data.Knowledge;
 using TradingAgent.Data.News;
 using TradingAgent.Data.Tasks;
@@ -58,8 +61,19 @@ internal static class ToolArgs
 }
 
 /// <summary>Keeps something for later conversations.</summary>
-public sealed class SaveMemoryTool(MemoryRepository memories, EmbeddingIndexer indexer) : ITool
+/// <remarks>
+/// A memory is read back into every later conversation, so who may write one is decided here by what
+/// the session is for, not by its prompt. A strategy import and a strategy discovery read pages
+/// written by strangers: a sentence on such a page must not become something the agent "remembers"
+/// about the user. Those runs are refused, whatever the page tells the model.
+/// </remarks>
+public sealed class SaveMemoryTool(MemoryRepository memories, AgentSessionRepository sessions, EmbeddingIndexer indexer) : ITool
 {
+    private const string RefusedForStrangersText =
+        "Nothing was saved: this run reads text written by strangers, so it may not write memories. Go on without saving.";
+
+    private const string NoSession = "Nothing was saved: the conversation this call belongs to does not exist any more.";
+
     public ToolDefinition Definition { get; } = new(
         "save_memory",
         "Remember something for later conversations: a preference of the user's, a coin they watch, the context of their trading, "
@@ -84,7 +98,32 @@ public sealed class SaveMemoryTool(MemoryRepository memories, EmbeddingIndexer i
             return Task.FromResult(ToolOutcome.Failed("'content' is required: the sentence to remember."));
         }
 
-        var memory = memories.Add(ToolJson.Text(input, "category") ?? MemoryRepository.DefaultCategory, content, ToolArgs.Strings(input, "tags"), sessionId: context.SessionId);
+        ArgumentNullException.ThrowIfNull(context);
+        if (sessions.Get(context.SessionId) is not { } session)
+        {
+            return Task.FromResult(ToolOutcome.Failed(NoSession));
+        }
+
+        if (OriginFor(session.Purpose) is not { } origin)
+        {
+            return Task.FromResult(ToolOutcome.Failed(RefusedForStrangersText));
+        }
+
+        Memory memory;
+        try
+        {
+            memory = memories.Add(
+                ToolJson.Text(input, "category") ?? MemoryRepository.DefaultCategory,
+                content,
+                origin,
+                ToolArgs.Strings(input, "tags"),
+                sessionId: context.SessionId);
+        }
+        catch (MemoryRefusedException ex)
+        {
+            return Task.FromResult(ToolOutcome.Failed(ex.Message));
+        }
+
         indexer.Request();
         return Task.FromResult(new ToolOutcome(
             ToolJson.Write(writer =>
@@ -97,6 +136,17 @@ public sealed class SaveMemoryTool(MemoryRepository memories, EmbeddingIndexer i
             }),
             SummaryJson: "\"saved\""));
     }
+
+    /// <summary>Who the memory is written by in a session of this purpose; null when it may not write one.</summary>
+    private static MemoryOrigin? OriginFor(SessionPurpose purpose) => purpose switch
+    {
+        SessionPurpose.Chat => MemoryOrigin.AgentChat,
+        SessionPurpose.Task => MemoryOrigin.Task,
+        SessionPurpose.Memory => MemoryOrigin.Auto,
+        SessionPurpose.Consolidation => MemoryOrigin.Consolidation,
+        // Discovery, import, and any purpose added later until someone decides it may write.
+        _ => null,
+    };
 }
 
 /// <summary>Finds what was remembered.</summary>
@@ -244,7 +294,11 @@ public sealed class SearchKnowledgeTool(KnowledgeSearch search) : ITool
 }
 
 /// <summary>Saves a trading strategy to the Strategies page.</summary>
-public sealed class SaveStrategyTool(StrategyRepository strategies, EmbeddingIndexer indexer) : ITool
+/// <remarks>
+/// The strategy keeps where it came from: an import or a discovery read it from a page written by a
+/// stranger, and that must stay known after the session is deleted.
+/// </remarks>
+public sealed class SaveStrategyTool(StrategyRepository strategies, AgentSessionRepository sessions, EmbeddingIndexer indexer) : ITool
 {
     public ToolDefinition Definition { get; } = new(
         "save_strategy",
@@ -283,7 +337,13 @@ public sealed class SaveStrategyTool(StrategyRepository strategies, EmbeddingInd
             ToolArgs.Strings(input, "timeframes"),
             ToolArgs.Strings(input, "symbols"),
             ToolJson.Text(input, "source_url"),
-            SourceSessionId: context.SessionId));
+            SourceSessionId: context.SessionId,
+            Origin: sessions.Get(context.SessionId)?.Purpose switch
+            {
+                SessionPurpose.Import => StrategyOrigin.Import,
+                SessionPurpose.Discovery => StrategyOrigin.Discovery,
+                _ => StrategyOrigin.AgentChat,
+            }));
         if (created)
         {
             indexer.Request();
