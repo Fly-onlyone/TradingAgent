@@ -31,7 +31,7 @@ internal sealed class PagesHarness : IDisposable
         Index = new KnowledgeIndex(database, TimeProvider.System);
         Embedders = new EmbedderResolver(Agent.Settings, new NoSecrets(), new HttpClient(new Refusing()));
         Indexer = new EmbeddingIndexer(Index, Embedders, Agent.Settings, NullLogger<EmbeddingIndexer>.Instance);
-        Search = new KnowledgeSearch(Index, Embedders, NullLogger<KnowledgeSearch>.Instance);
+        Search = new KnowledgeSearch(Index, Embedders, TimeProvider.System, NullLogger<KnowledgeSearch>.Instance);
         var notifications = new NotificationService(database, Agent.Settings, new NoToasts(), TimeProvider.System, NullLogger<NotificationService>.Instance);
         Scheduler = new AgentTaskScheduler(
             Tasks, Agent.Sessions, Agent.Runner, Agent.Events, notifications, Blocks, Agent.Settings, TimeProvider.System, NullLogger<AgentTaskScheduler>.Instance);

@@ -423,10 +423,163 @@ public sealed class KnowledgeStoreTests : IDisposable
         var kind = KnowledgeIndex.Find("strategy_knowledge")!;
 
         var ids = index.Keyword(kind, "range breakout", 10);
-        var hits = index.Load(kind, [.. ids.Select(id => (id, 1.0)), ("gone", 0.5)]);
+        var hits = index.Load(kind, [.. ids.Select(hit => (hit.Id, 1.0)), ("gone", 0.5)]);
 
         var hit = Assert.Single(hits);
         Assert.Equal((breakout.Id, "Strategy", "Breakout", "Buy the breakout of a range."), (hit.Id, hit.Label, hit.Title, hit.Body));
         Assert.Empty(index.Keyword(kind, "   ", 10));
+    }
+
+    [Fact]
+    public void Keyword_search_gives_the_full_text_score_of_each_item_best_first()
+    {
+        var index = new KnowledgeIndex(_temp.Database, _time);
+        var strategies = new StrategyRepository(_temp.Database, _time);
+        var both = strategies.Save(new StrategyDraft("Range breakout", "Buy the breakout of a range.")).Strategy;
+        var one = strategies.Save(new StrategyDraft("Fading", "Sell the upper edge of a range and wait for the middle.")).Strategy;
+        // Other rows, so that a word two strategies hold is not a word most of them hold.
+        for (var number = 1; number <= 6; number++)
+        {
+            strategies.Save(new StrategyDraft($"Filler {number}", "Buy red days."));
+        }
+
+        var hits = index.Keyword(KnowledgeIndex.Find("strategy_knowledge")!, "range breakout", 10);
+
+        Assert.Equal([both.Id, one.Id], hits.Select(hit => hit.Id));
+        // The score of FTS5: negative, and more negative is better.
+        Assert.True(hits[0].Bm25 < hits[1].Bm25 && hits[1].Bm25 < 0);
+    }
+
+    [Fact]
+    public void A_memory_out_of_use_is_left_out_of_the_words_and_of_the_vectors()
+    {
+        var index = new KnowledgeIndex(_temp.Database, _time);
+        var memories = new MemoryRepository(_temp.Database, _time);
+        var kind = KnowledgeIndex.Find("agent_memory")!;
+        var kept = memories.Add("preference", "The user caps leverage at 3x.", MemoryOrigin.User);
+        var expiring = memories.Add("general", "Leverage is cheap today.", MemoryOrigin.AgentChat, expiresAt: _time.Now.AddHours(1).ToUnixTimeMilliseconds());
+        var replaced = memories.Add("preference", "The user caps leverage at 5x.", MemoryOrigin.AgentChat);
+        foreach (var memory in new[] { kept, expiring, replaced })
+        {
+            index.Store(kind, memory.Id, "ollama:a", memory.Content, [1f, 0f]);
+        }
+
+        Assert.Equal(3, index.Keyword(kind, "leverage", 10).Count);
+        Assert.Equal(3, index.Vectors(kind, "ollama:a").Count);
+
+        memories.MarkReplaced(replaced.Id, kept.Id);
+        _time.Now += TimeSpan.FromHours(2);
+
+        Assert.Equal(kept.Id, Assert.Single(index.Keyword(kind, "leverage", 10)).Id);
+        Assert.Equal(kept.Id, Assert.Single(index.Vectors(kind, "ollama:a")).Id);
+        // The vectors stay: a restored memory is found again without asking the provider.
+        Assert.Equal(3, _temp.Scalar<long>("SELECT count(*) FROM vectors;"));
+        Assert.True(memories.Restore(replaced.Id));
+        Assert.Equal(new[] { kept.Id, replaced.Id }.Order(), index.Vectors(kind, "ollama:a").Select(vector => vector.Id).Order());
+        // An id is read whether in use or not: the caller got it from a search that left the others out.
+        Assert.Single(index.Load(kind, [(expiring.Id, 1.0)]));
+    }
+
+    [Fact]
+    public void A_loaded_item_says_how_old_it_is_whether_it_fades_who_wrote_it_and_whether_it_is_pinned()
+    {
+        var index = new KnowledgeIndex(_temp.Database, _time);
+        var memories = new MemoryRepository(_temp.Database, _time);
+        var created = _time.Now.ToUnixTimeMilliseconds();
+        var observation = memories.Add("market_observation", "Funding is high.", MemoryOrigin.AgentChat);
+        var pinned = memories.Add("trading_context", "The account is in a drawdown.", MemoryOrigin.Task);
+        memories.SetPinned(pinned.Id, true);
+        var rationale = memories.Add("decision_rationale", "Sold because the range broke.", MemoryOrigin.AgentChat);
+        var stays = MemoryRepository.Categories
+            .Where(category => category is not ("market_observation" or "decision_rationale" or "trading_context"))
+            .Select(category => memories.Add(category, $"A memory of the kind {category}.", MemoryOrigin.User))
+            .ToList();
+        var strategy = new StrategyRepository(_temp.Database, _time).Save(new StrategyDraft("Imported", "From a page.", Origin: StrategyOrigin.Import)).Strategy;
+        var news = new NewsRepository(_temp.Database, _time);
+        news.AddSource("Example", "https://news.example.com/feed");
+        news.Insert(news.ListSources()[0].Id, new NewArticle("https://news.example.com/dated", "Dated", "Has a date.", 1000, []));
+        news.Insert(news.ListSources()[0].Id, new NewArticle("https://news.example.com/undated", "Undated", "Has none.", null, []));
+        _time.Now += TimeSpan.FromHours(1);
+        memories.Update(observation.Id, "market_observation", "Funding is low.");
+        var memory = KnowledgeIndex.Find("agent_memory")!;
+
+        var loaded = index.Load(memory, [(observation.Id, 1), (pinned.Id, 1), (rationale.Id, 1), .. stays.Select(item => (item.Id, 1.0))]);
+        var loadedStrategy = Assert.Single(index.Load(KnowledgeIndex.Find("strategy_knowledge")!, [(strategy.Id, 1)]));
+        var articles = news.Recent(10).ToDictionary(article => article.Title, article => article.Id);
+        var loadedNews = index.Load(KnowledgeIndex.Find("news_article")!, [(articles["Dated"], 1), (articles["Undated"], 1)]);
+
+        // A memory is as old as its last change.
+        Assert.Equal((_time.Now.ToUnixTimeMilliseconds(), true, "agent_chat", false), (loaded[0].Time, loaded[0].Fades, loaded[0].Origin, loaded[0].Pinned));
+        // Pinned: it stays as it is, whatever its category.
+        Assert.Equal((created, false, "task", true), (loaded[1].Time, loaded[1].Fades, loaded[1].Origin, loaded[1].Pinned));
+        Assert.True(loaded[2].Fades);
+        Assert.Equal(4, stays.Count);
+        Assert.All(loaded.Skip(3), hit => Assert.Equal((false, "user"), (hit.Fades, hit.Origin)));
+        Assert.Equal((created, false, "import", false), (loadedStrategy.Time, loadedStrategy.Fades, loadedStrategy.Origin, loadedStrategy.Pinned));
+        Assert.Equal((1000L, true, null), (loadedNews[0].Time, loadedNews[0].Fades, loadedNews[0].Origin));
+        // No date in the feed: the time it was read.
+        Assert.Equal((created, true), (loadedNews[1].Time, loadedNews[1].Fades));
+    }
+
+    [Fact]
+    public void The_pieces_of_a_strategy_are_stored_searched_embedded_and_removed_with_it()
+    {
+        var index = new KnowledgeIndex(_temp.Database, _time);
+        var strategies = new StrategyRepository(_temp.Database, _time);
+        var kind = KnowledgeIndex.Find("strategy_knowledge")!;
+        var strategy = strategies.Save(new StrategyDraft("Breakout retest", "Enter on the retest.", """["engulfing candle"]""")).Strategy;
+        var before = Assert.Single(index.StrategySources());
+        Assert.Equal(
+            (strategy.Id, "Enter on the retest.", """["engulfing candle"]""", "{}", "{}", null),
+            (before.Id, before.Description, before.EntryRulesJson, before.ExitRulesJson, before.RiskParamsJson, before.PieceHash));
+
+        var hash = KnowledgeIndex.SourceHash("the whole text");
+        index.ReplacePieces(kind, strategy.Id, hash, ["Enter on the retest. Wait for an engulfing candle.", "Stop below the swing low."]);
+
+        Assert.Equal(hash, Assert.Single(index.StrategySources()).PieceHash);
+        var word = Assert.Single(index.PieceKeyword(kind, "swing", 10));
+        Assert.True(word.ItemId == strategy.Id && word.Bm25 < 0);
+        // The words of a piece are in the pieces' index only, and what is typed is never query syntax there either.
+        Assert.Empty(index.Keyword(kind, "swing", 10));
+        Assert.Empty(index.PieceKeyword(kind, "   ", 10));
+        Assert.NotNull(index.PieceKeyword(kind, "\"unbalanced NEAR(a b) text:x*", 10));
+
+        var pending = index.PendingPieces(kind, "ollama:a", 10);
+        Assert.Equal(["Enter on the retest. Wait for an engulfing candle.", "Stop below the swing low."], pending.Select(piece => piece.Text));
+        Assert.Single(index.PendingPieces(kind, "ollama:a", 1));
+        Assert.Empty(index.PieceVectors(kind, "ollama:a"));
+
+        index.StorePieceVector(pending[1], "ollama:a", [0.6f, 0.8f]);
+
+        Assert.Equal(pending[0], Assert.Single(index.PendingPieces(kind, "ollama:a", 10)));
+        var (itemId, vector) = Assert.Single(index.PieceVectors(kind, "ollama:a"));
+        Assert.Equal(strategy.Id, itemId);
+        Assert.Equal([0.6f, 0.8f], vector);
+        // Another model: its vectors cannot be compared with these, so both pieces wait again.
+        Assert.Equal(2, index.PendingPieces(kind, "ollama:b", 10).Count);
+        Assert.Empty(index.PieceVectors(kind, "ollama:b"));
+
+        // New pieces take the place of the old ones, and of their vectors.
+        index.ReplacePieces(kind, strategy.Id, "other", ["Wait for a hammer candle."]);
+        Assert.Empty(index.PieceKeyword(kind, "swing", 10));
+        Assert.Single(index.PieceKeyword(kind, "hammer", 10));
+        Assert.Empty(index.PieceVectors(kind, "ollama:a"));
+        // A vector that arrives for a piece that is gone lands nowhere, also when its row number was given again.
+        index.StorePieceVector(pending[0], "ollama:a", [1f, 0f]);
+        index.StorePieceVector(pending[1], "ollama:a", [1f, 0f]);
+        Assert.Empty(index.PieceVectors(kind, "ollama:a"));
+
+        index.StorePieceVector(Assert.Single(index.PendingPieces(kind, "ollama:a", 10)), "ollama:a", [1f, 0f]);
+        Assert.Single(index.PieceVectors(kind, "ollama:a"));
+        Assert.True(strategies.Delete(strategy.Id));
+        Assert.Equal(0, _temp.Scalar<long>("SELECT count(*) FROM search_chunks;"));
+        Assert.Empty(index.PieceKeyword(kind, "hammer", 10));
+        Assert.Empty(index.PieceVectors(kind, "ollama:a"));
+
+        // No pieces removes what there was.
+        var other = strategies.Save(new StrategyDraft("Other", "Another one.")).Strategy;
+        index.ReplacePieces(kind, other.Id, "x", ["A piece."]);
+        index.ReplacePieces(kind, other.Id, string.Empty, []);
+        Assert.Equal(0, _temp.Scalar<long>("SELECT count(*) FROM search_chunks;"));
     }
 }

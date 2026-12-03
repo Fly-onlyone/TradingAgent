@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Net;
 using System.Text;
 using System.Text.Json;
@@ -44,7 +45,7 @@ internal sealed class KnowledgeHarness : IDisposable
         Index = new KnowledgeIndex(Database, Clock);
         Embedders = new EmbedderResolver(Settings, Secrets, new HttpClient(Embedding));
         Indexer = new EmbeddingIndexer(Index, Embedders, Settings, NullLogger<EmbeddingIndexer>.Instance);
-        Search = new KnowledgeSearch(Index, Embedders, NullLogger<KnowledgeSearch>.Instance);
+        Search = new KnowledgeSearch(Index, Embedders, Clock, NullLogger<KnowledgeSearch>.Instance);
         Notifications = new NotificationService(Database, Settings, new SilentToasts(), Clock, NullLogger<NotificationService>.Instance);
         Runner = new AgentRunner(Sessions, Messages, Events, new Resolver(this), NullLogger<AgentRunner>.Instance);
     }
@@ -165,6 +166,9 @@ internal sealed class EmbeddingStub : HttpMessageHandler
 
     public HttpStatusCode Status { get; set; } = HttpStatusCode.OK;
 
+    /// <summary>The vector of a text, for a test that needs more than two directions. It need not be of length one.</summary>
+    public Func<string, float[]>? Vector { get; set; }
+
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
     {
         using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(cancellationToken));
@@ -177,15 +181,16 @@ internal sealed class EmbeddingStub : HttpMessageHandler
 
         // Not of length one, and given last first, to prove the client normalizes and reads "index".
         var items = texts
-            .Select((text, index) => (text.Contains("leverage", StringComparison.OrdinalIgnoreCase) || text.Contains("risk", StringComparison.OrdinalIgnoreCase)
-                ? $$"""{"index":{{index}},"embedding":[3,0]}"""
-                : $$"""{"index":{{index}},"embedding":[0,2]}"""))
+            .Select((text, index) => $$"""{"index":{{index}},"embedding":[{{string.Join(',', (Vector ?? LeverageOrNot)(text).Select(value => value.ToString(CultureInfo.InvariantCulture)))}}]}""")
             .Reverse();
         return new HttpResponseMessage(HttpStatusCode.OK)
         {
             Content = new StringContent("{\"data\":[" + string.Join(',', items) + "]}", Encoding.UTF8, "application/json"),
         };
     }
+
+    private static float[] LeverageOrNot(string text) =>
+        text.Contains("leverage", StringComparison.OrdinalIgnoreCase) || text.Contains("risk", StringComparison.OrdinalIgnoreCase) ? [3f, 0f] : [0f, 2f];
 }
 
 public sealed class EmbeddingTests : IDisposable

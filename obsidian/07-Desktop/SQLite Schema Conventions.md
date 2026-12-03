@@ -80,7 +80,8 @@ session it was written in is deleted. Three columns say it:
 - **Pieces of a long text**: `search_chunks` (`kind`, `item_id`, `position`, `text`, `source_hash`,
   and `embedder` / `dim` / `data` once embedded) with its own index `search_chunks_fts`. Only
   `strategy_knowledge` is a kind so far. The pieces of a strategy go when its name or description
-  changes or it is deleted. Nothing reads or writes the table yet.
+  changes or it is deleted. `EmbeddingIndexer` writes them and `KnowledgeSearch` reads them; see
+  [[Knowledge and Search]].
 
 ## Migrations
 
