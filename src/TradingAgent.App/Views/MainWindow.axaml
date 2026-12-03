@@ -304,9 +304,7 @@
                       <DataTemplate x:DataType="vm:ThemeChoiceViewModel">
                         <Button Classes="themeTile"
                                 AutomationProperties.Name="{Binding Label}"
-                                Click="OnThemeChosen"
-                                Command="{Binding $parent[ItemsControl].((vm:MainViewModel)DataContext).Header.ChooseThemeCommand}"
-                                CommandParameter="{Binding}">
+                                Click="OnThemeChosen">
                           <Border Width="110"
                                   Padding="8"
                                   CornerRadius="{DynamicResource RadiusCard}"

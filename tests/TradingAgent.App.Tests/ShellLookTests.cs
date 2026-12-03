@@ -204,6 +204,57 @@ public sealed class ShellLookTests : IDisposable
         window.Close();
     }
 
+    [AvaloniaFact]
+    public void A_press_on_a_theme_in_the_header_switches_the_theme_and_closes_the_selector()
+    {
+        using var services = ShellApp.BuildServices(_info, _paths);
+        var main = services.GetRequiredService<MainViewModel>();
+        var appearance = services.GetRequiredService<AppearanceState>();
+        var window = new MainWindow { DataContext = main };
+        window.Show();
+        Dispatcher.UIThread.RunJobs();
+        var themeButton = window.GetVisualDescendants().OfType<Button>().Single(button => button.Name == "ThemeButton");
+        var selector = Assert.IsType<Flyout>(themeButton.Flyout);
+        selector.ShowAt(themeButton);
+        Dispatcher.UIThread.RunJobs();
+
+        var jade = Assert.IsAssignableFrom<Control>(selector.Content)
+            .GetVisualDescendants()
+            .OfType<Button>()
+            .Single(button => AutomationProperties.GetName(button) == "Jade");
+        jade.Press();
+        Dispatcher.UIThread.RunJobs();
+
+        Assert.Same(ThemePreset.Jade, appearance.Preset);
+        Assert.Equal(["Jade"], main.Header.Themes.Where(theme => theme.IsActive).Select(theme => theme.Label));
+        Assert.False(selector.IsOpen);
+        window.Close();
+    }
+
+    [AvaloniaFact]
+    public void A_press_on_a_theme_on_the_settings_page_switches_the_theme()
+    {
+        using var services = ShellApp.BuildServices(_info, _paths);
+        var main = services.GetRequiredService<MainViewModel>();
+        var appearance = services.GetRequiredService<AppearanceState>();
+        var window = new MainWindow { DataContext = main };
+        window.Show();
+        main.SelectedNavItem = main.NavItems.Single(row => row.Title == "Settings");
+        Dispatcher.UIThread.RunJobs();
+        var tab = window.GetVisualDescendants().OfType<TabItem>().Single(item => Equals(item.Header, "Appearance"));
+        tab.IsSelected = true;
+        Dispatcher.UIThread.RunJobs();
+
+        var glacier = window.GetVisualDescendants()
+            .OfType<Button>()
+            .Single(button => button.Classes.Contains("themeTile") && AutomationProperties.GetName(button) == "Glacier");
+        glacier.Press();
+        Dispatcher.UIThread.RunJobs();
+
+        Assert.Same(ThemePreset.Glacier, appearance.Preset);
+        window.Close();
+    }
+
     [Fact]
     public void The_particles_drift_wrap_at_the_edges_and_come_to_rest()
     {

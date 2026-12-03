@@ -177,6 +177,32 @@ public sealed class ChatLookTests : IDisposable
         window.Close();
     }
 
+    [AvaloniaFact]
+    public void A_press_on_an_effort_level_chooses_it_and_closes_the_list()
+    {
+        using var chat = NewChat();
+        var view = new ChatView { DataContext = chat };
+        var window = new Window { Content = view };
+        window.Show();
+        Dispatcher.UIThread.RunJobs();
+        var effortButton = Assert.IsType<Button>(view.FindControl<Button>("EffortButton"));
+        var list = Assert.IsType<Flyout>(effortButton.Flyout);
+        list.ShowAt(effortButton);
+        Dispatcher.UIThread.RunJobs();
+        var other = chat.Efforts.First(effort => effort != chat.Effort);
+
+        var row = Assert.IsAssignableFrom<Control>(list.Content)
+            .GetVisualDescendants()
+            .OfType<Button>()
+            .Single(button => Equals(button.Content, other));
+        row.Press();
+        Dispatcher.UIThread.RunJobs();
+
+        Assert.Equal(other, chat.Effort);
+        Assert.False(list.IsOpen);
+        window.Close();
+    }
+
     private ChatViewModel NewChat() =>
         new(_agent.Sessions, _agent.Messages, _agent.Runner, _agent.Questions, _agent.Events, action => action(), _agent.Settings);
 

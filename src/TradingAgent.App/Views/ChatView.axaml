@@ -497,9 +497,7 @@
                         <ItemsControl.ItemTemplate>
                           <DataTemplate x:DataType="x:String">
                             <Button Classes="inherit menuRow" Content="{Binding}"
-                                    Click="OnEffortChosen"
-                                    Command="{Binding $parent[ItemsControl].((vm:ChatViewModel)DataContext).ChooseEffortCommand}"
-                                    CommandParameter="{Binding}" />
+                                    Click="OnEffortChosen" />
                           </DataTemplate>
                         </ItemsControl.ItemTemplate>
                       </ItemsControl>
