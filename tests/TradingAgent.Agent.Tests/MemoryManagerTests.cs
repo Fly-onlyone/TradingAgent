@@ -318,6 +318,20 @@ public sealed class MemoryManagerTests
     }
 
     [Fact]
+    public async Task A_provider_whose_name_throws_is_logged_under_a_fixed_name_and_the_background_task_does_not_fault()
+    {
+        _outside.NameFailure = new InvalidOperationException("No name today.");
+        _outside.Sync = (_, _) => throw new InvalidOperationException("Could not store the turn.");
+        var manager = Manager(withOutside: true);
+
+        manager.TurnFinished(new TurnRecord("session", SessionPurpose.Chat, Question, "It is in the drawer."));
+        await manager.Pending.WaitAsync(TimeSpan.FromSeconds(10), Ct);
+
+        Assert.True(manager.Pending.IsCompletedSuccessfully);
+        Assert.Equal([MemoryManager.UnnamedProvider, "turn sync", nameof(InvalidOperationException)], Assert.Single(_log.Lines).Values);
+    }
+
+    [Fact]
     public async Task A_turn_that_did_not_complete_is_not_passed_on()
     {
         var manager = Manager(withOutside: true);

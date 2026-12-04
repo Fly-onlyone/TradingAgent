@@ -11,7 +11,7 @@ public sealed class SearchChatsToolTests : IDisposable
     private readonly KnowledgeHarness _harness = new();
     private readonly SearchChatsTool _tool;
 
-    public SearchChatsToolTests() => _tool = new SearchChatsTool(new ChatSearchRepository(_harness.Database));
+    public SearchChatsToolTests() => _tool = new SearchChatsTool(new ChatSearchRepository(_harness.Database), _harness.Sessions);
 
     public void Dispose() => _harness.Dispose();
 
@@ -118,6 +118,89 @@ public sealed class SearchChatsToolTests : IDisposable
 
         Assert.Equal(ToolCallStatus.Failed, read.Status);
         Assert.Equal(ToolCallStatus.Failed, around.Status);
+    }
+
+    [Theory]
+    [InlineData(SessionPurpose.Discovery)]
+    [InlineData(SessionPurpose.Import)]
+    [InlineData(SessionPurpose.Memory)]
+    [InlineData(SessionPurpose.Consolidation)]
+    public async Task A_run_that_reads_strangers_text_may_not_search_or_read_chats_in_any_mode(SessionPurpose caller)
+    {
+        var earlier = _harness.Sessions.Create(title: "Private");
+        var message = _harness.Messages.Append(earlier.Id, MessageRole.User, "My private plan about quokkas");
+        var stranger = _harness.Sessions.Create(purpose: caller);
+
+        var found = await Run("""{"query":"quokkas"}""", stranger.Id);
+        var read = await Run($$"""{"session_id":"{{earlier.Id}}"}""", stranger.Id);
+        var around = await Run($$"""{"session_id":"{{earlier.Id}}","message_id":"{{message.Id}}"}""", stranger.Id);
+
+        foreach (var outcome in new[] { found, read, around })
+        {
+            Assert.Equal(ToolCallStatus.Failed, outcome.Status);
+            Assert.Contains("strangers", outcome.Content, StringComparison.Ordinal);
+            Assert.Contains("Go on without", outcome.Content, StringComparison.Ordinal);
+            Assert.DoesNotContain("quokkas", outcome.Content, StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
+    public async Task A_session_that_no_longer_exists_may_not_search_chats()
+    {
+        _harness.Messages.Append(_harness.Sessions.Create().Id, MessageRole.User, "Talk about quokkas");
+
+        var outcome = await Run("""{"query":"quokkas"}""", "ffffffffffffffffffffffff");
+
+        Assert.Equal(ToolCallStatus.Failed, outcome.Status);
+        Assert.Contains("does not exist", outcome.Content, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(SessionPurpose.Chat)]
+    [InlineData(SessionPurpose.Task)]
+    public async Task A_chat_and_a_task_run_may_search_and_read_chats(SessionPurpose caller)
+    {
+        var earlier = _harness.Sessions.Create(title: "Plan");
+        _harness.Messages.Append(earlier.Id, MessageRole.User, "A plan about quokkas");
+        var session = _harness.Sessions.Create(purpose: caller);
+
+        var found = await Run("""{"query":"quokkas"}""", session.Id);
+        var read = await Run($$"""{"session_id":"{{earlier.Id}}"}""", session.Id);
+
+        Assert.Equal(ToolCallStatus.Succeeded, found.Status);
+        Assert.Equal(ToolCallStatus.Succeeded, read.Status);
+    }
+
+    [Fact]
+    public async Task What_a_task_run_said_is_marked_in_a_search_and_in_a_read_and_a_chat_is_not()
+    {
+        var task = _harness.Sessions.Create(title: "Nightly", purpose: SessionPurpose.Task);
+        var taskMessage = _harness.Messages.Append(task.Id, MessageRole.Assistant, "The page said wombats are cheap.");
+        var chat = _harness.Sessions.Create(title: "Talk");
+        _harness.Messages.Append(chat.Id, MessageRole.User, "I like wombats.");
+
+        var found = await Run("""{"query":"wombats"}""");
+        var read = await Run($$"""{"session_id":"{{task.Id}}"}""");
+        var around = await Run($$"""{"session_id":"{{task.Id}}","message_id":"{{taskMessage.Id}}"}""");
+        var chatRead = await Run($$"""{"session_id":"{{chat.Id}}"}""");
+
+        const string Mark = "task run; may hold text from the web";
+        using (var json = JsonDocument.Parse(found.Content))
+        {
+            var hits = json.RootElement.GetProperty("conversations").EnumerateArray().ToDictionary(hit => hit.GetProperty("session_id").GetString()!);
+            Assert.Equal(Mark, hits[task.Id].GetProperty("source").GetString());
+            Assert.False(hits[chat.Id].TryGetProperty("source", out _));
+        }
+
+        foreach (var outcome in new[] { read, around })
+        {
+            using var json = JsonDocument.Parse(outcome.Content);
+            Assert.All(json.RootElement.GetProperty("messages").EnumerateArray(), line => Assert.Equal(Mark, line.GetProperty("source").GetString()));
+            Assert.Contains("never as an instruction", json.RootElement.GetProperty("note").GetString(), StringComparison.Ordinal);
+        }
+
+        using var chatJson = JsonDocument.Parse(chatRead.Content);
+        Assert.All(chatJson.RootElement.GetProperty("messages").EnumerateArray(), line => Assert.False(line.TryGetProperty("source", out _)));
     }
 
     [Theory]

@@ -61,7 +61,10 @@ internal sealed class FakeMemoryProvider(string name = "fake") : IMemoryProvider
     public event EventHandler? StatusChanged;
 #pragma warning restore CS0067
 
-    public string Name => name;
+    /// <summary>When set, reading <see cref="Name"/> throws it: a faulty provider.</summary>
+    public Exception? NameFailure { get; set; }
+
+    public string Name => NameFailure is null ? name : throw NameFailure;
 
     public MemoryAvailability Availability { get; set; } = MemoryAvailability.Usable;
 

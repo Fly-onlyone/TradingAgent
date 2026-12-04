@@ -113,8 +113,8 @@ public sealed class TradingSystemPrompt(ISettingsStore settings, MemoryManager? 
     }
 
     /// <summary>
-    /// The memories the user pinned and the user's preferences, so that the model knows them without
-    /// asking. Empty when there are none.
+    /// What the user typed or pinned, and the preferences the agent saved itself (told apart in the
+    /// block), so that the model knows them without asking. Empty when there are none.
     /// </summary>
     /// <remarks>
     /// What goes in, in which order and how much of it is decided by the memory manager
@@ -126,7 +126,7 @@ public sealed class TradingSystemPrompt(ISettingsStore settings, MemoryManager? 
         var block = memory?.PromptBlock();
         return string.IsNullOrEmpty(block)
             ? string.Empty
-            : "\n\n## What the user pinned and prefers\nFrom earlier conversations: the memories the user pinned, then the user's preferences. "
+            : "\n\n## What is remembered about the user\nFrom earlier conversations, in two parts: what the user typed or pinned, and what you saved yourself. "
               + "`search_memory` finds everything else that was remembered.\n"
               + block;
     }

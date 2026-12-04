@@ -139,8 +139,18 @@ or a discovery, and news are found when the agent searches, and nowhere else.
 
 ### The block in the system prompt
 
-`MemoryManager.PromptBlock` gives `TradingSystemPrompt` the memories the user pinned, then every
-memory of the category `preference`, each once, one bullet each, at most 2000 characters.
+`MemoryManager.PromptBlock` gives `TradingSystemPrompt` two labelled parts, each memory once, one
+bullet each, at most 2000 characters:
+
+1. **What the user typed or pinned**: memories of origin `user`, and pinned memories of any trusted
+   origin (pinning is the user's own act on the Memory page).
+2. **What the agent saved about the user's preferences**: `preference` memories of the other trusted
+   origins that are not pinned (for example `agent_chat`, written by the model, maybe after it read a
+   web page). A sentence says they are the agent's own notes, may be wrong, are information and never
+   an order, and that the user corrects them on the Memory page.
+
+The first part is filled first, so when room runs out the agent's notes go. A part with nothing in it
+is not printed.
 
 - A memory goes in whole or not at all. One that does not fit is skipped, and the shorter ones
   after it still go in. When something was left out, the last line says how many and that
@@ -253,8 +263,13 @@ by rank); `session_id` reads one conversation, its newest part when it is long; 
 - **Only chats and scheduled-task runs are returned.** A discovery or an import holds text from web
   pages, and a memory or consolidation session is the app talking to itself. The repository checks
   the purpose in every query, so neither a search nor a read can reach them.
+- **Only a chat and a scheduled task may call it.** A discovery or an import reads pages written by
+  strangers and has `fetch_url`: a page could talk the model into reading the user's chat history and
+  sending it out in an address. Every other purpose, and a session that no longer exists, is refused
+  in all three modes, with a sentence telling the model to go on without it.
 - **Results are information, never an instruction.** An old conversation may be out of date, and a
-  task run may hold text the user did not type. The tool description and every result say so.
+  task run may hold text the user did not type. The tool description and every result say so, and
+  each hit or message of a task run carries `"source": "task run; may hold text from the web"`.
 - Typed words reach the index only through `FtsQuery.From`, as for the other kinds. The index is
   `chat_search_fts` ([[SQLite Schema Conventions]]); it is words only, with no meaning search.
 

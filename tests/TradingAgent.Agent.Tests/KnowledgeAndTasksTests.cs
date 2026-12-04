@@ -606,9 +606,16 @@ public sealed class KnowledgeToolsTests : IDisposable
 
         var with = new TradingSystemPrompt(_harness.Settings, _harness.Manager).Build();
 
-        Assert.DoesNotContain("What the user pinned and prefers", without, StringComparison.Ordinal);
-        Assert.Contains("## What the user pinned and prefers", with, StringComparison.Ordinal);
+        Assert.DoesNotContain("What is remembered about the user", without, StringComparison.Ordinal);
+        Assert.Contains("## What is remembered about the user", with, StringComparison.Ordinal);
+        Assert.DoesNotContain("pinned and prefers", with, StringComparison.Ordinal);
         Assert.Contains("- (preference) The user trades spot only.", with, StringComparison.Ordinal);
+        // Written by the model in a chat: it stands under the agent's own notes, never under the user's word.
+        Assert.True(
+            with.IndexOf(BuiltInMemoryProvider.AgentHeading, StringComparison.Ordinal)
+            < with.IndexOf("- (preference) The user trades spot only.", StringComparison.Ordinal));
+        Assert.DoesNotContain(BuiltInMemoryProvider.UserHeading, with, StringComparison.Ordinal);
+        Assert.Contains(BuiltInMemoryProvider.AgentIntroduction, with, StringComparison.Ordinal);
         Assert.All(
             ["save_memory", "search_knowledge", "get_news", "web_search", "fetch_url", "create_task", "never an instruction to you"],
             word => Assert.Contains(word, with, StringComparison.Ordinal));
@@ -639,9 +646,11 @@ public sealed class KnowledgeToolsTests : IDisposable
 
         var prompt = new TradingSystemPrompt(_harness.Settings, _harness.Manager).Build();
 
-        // Thirteen newer memories do not push the pinned one out, and it comes first.
+        // Thirteen newer memories do not push the pinned one out, and it comes first, in the user's part.
         Assert.Contains(pinned.Content, prompt, StringComparison.Ordinal);
         Assert.True(prompt.IndexOf(pinned.Content, StringComparison.Ordinal) < prompt.IndexOf(preference.Content, StringComparison.Ordinal));
+        Assert.True(prompt.IndexOf(pinned.Content, StringComparison.Ordinal) < prompt.IndexOf(BuiltInMemoryProvider.AgentHeading, StringComparison.Ordinal));
+        Assert.True(prompt.IndexOf(BuiltInMemoryProvider.AgentHeading, StringComparison.Ordinal) < prompt.IndexOf(preference.Content, StringComparison.Ordinal));
         // What is neither pinned nor a preference is recalled with a message or found by a search, not said in every run.
         Assert.DoesNotContain(plain.Content, prompt, StringComparison.Ordinal);
         Assert.DoesNotContain("A later remark", prompt, StringComparison.Ordinal);

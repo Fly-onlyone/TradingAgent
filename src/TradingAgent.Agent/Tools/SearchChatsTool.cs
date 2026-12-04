@@ -9,14 +9,31 @@ namespace TradingAgent.Agent.Tools;
 
 /// <summary>Finds and reads what was said in earlier conversations.</summary>
 /// <remarks>
+/// <para>
 /// The agent can already search what it saved on purpose (memories) but not what was only said. This
 /// tool returns real messages, with no model call, from chats and scheduled-task runs. Discovery and
 /// import runs are never returned: they hold text from the web (see <see cref="ChatSearchRepository"/>).
 /// What an old conversation says may be out of date, and a task run may hold text the user never typed,
-/// so every result says it is information and not an instruction.
+/// so every result says it is information and not an instruction, and a message of a task run says where
+/// it comes from.
+/// </para>
+/// <para>
+/// Only a chat and a scheduled task may call it. A strategy import or discovery reads pages written by
+/// strangers and has <c>fetch_url</c>: a page could talk the model into reading the user's chat history
+/// and sending it out in a web address. So every other purpose is refused, in all three modes, and so
+/// is a purpose added later until someone decides it may. A session that no longer exists is refused too.
+/// </para>
 /// </remarks>
-public sealed class SearchChatsTool(ChatSearchRepository chats) : ITool
+public sealed class SearchChatsTool(ChatSearchRepository chats, AgentSessionRepository sessions) : ITool
 {
+    private const string RefusedForStrangersText =
+        "Nothing was searched: this run reads text written by strangers, so it may not read the user's earlier conversations. Go on without them.";
+
+    private const string NoSession =
+        "Nothing was searched: the conversation this call belongs to does not exist any more. Go on without earlier conversations.";
+
+    private const string TaskSource = "task run; may hold text from the web";
+
     /// <summary>Longest text of one message in a result, in characters.</summary>
     public const int MaxMessageLength = 2000;
 
@@ -52,12 +69,31 @@ public sealed class SearchChatsTool(ChatSearchRepository chats) : ITool
     public Task<ToolOutcome> InvokeAsync(JsonElement input, ToolContext context, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(context);
+        if (sessions.Get(context.SessionId) is not { } session)
+        {
+            return Task.FromResult(ToolOutcome.Failed(NoSession));
+        }
+
+        if (session.Purpose is not (SessionPurpose.Chat or SessionPurpose.Task))
+        {
+            return Task.FromResult(ToolOutcome.Failed(RefusedForStrangersText));
+        }
+
         return Task.FromResult(Invoke(input, context));
     }
 
     private static string Time(long unixMs) => ToolArgs.Time(unixMs);
 
     private static string Kind(SessionPurpose purpose) => AgentWire.Name(purpose);
+
+    /// <summary>Marks what a task run said: it may quote a page the task read. A chat has no mark.</summary>
+    private static void WriteSource(Utf8JsonWriter writer, SessionPurpose purpose)
+    {
+        if (purpose == SessionPurpose.Task)
+        {
+            writer.WriteString("source", TaskSource);
+        }
+    }
 
     /// <summary>The text of a message cut to <see cref="MaxMessageLength"/>, and whether it was cut.</summary>
     private static (string Text, bool Cut) Shorten(string text)
@@ -164,6 +200,7 @@ public sealed class SearchChatsTool(ChatSearchRepository chats) : ITool
                     writer.WriteString("role", AgentWire.Name(hit.Role));
                     writer.WriteString("time", Time(hit.Timestamp));
                     writer.WriteString("snippet", hit.Snippet);
+                    WriteSource(writer, hit.Purpose);
                     writer.WriteEndObject();
                 }
 
@@ -207,6 +244,7 @@ public sealed class SearchChatsTool(ChatSearchRepository chats) : ITool
                     writer.WriteString("role", AgentWire.Name(line.Role));
                     writer.WriteString("time", Time(line.Timestamp));
                     writer.WriteString("text", cut ? $"{text} [cut: {MaxMessageLength} of {line.Text.Length} characters shown]" : text);
+                    WriteSource(writer, window.Purpose);
                     if (cut)
                     {
                         writer.WriteBoolean("truncated", true);

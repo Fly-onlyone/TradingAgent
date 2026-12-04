@@ -28,6 +28,9 @@ public sealed partial class MemoryManager
     /// <summary>The size of the memory block in the system prompt, in characters.</summary>
     public const int PromptCharacters = 2000;
 
+    /// <summary>What a log line calls a provider whose name cannot be read.</summary>
+    public const string UnnamedProvider = "unnamed";
+
     /// <summary>The most items attached to one message.</summary>
     public const int RecallLimit = 6;
 
@@ -129,7 +132,7 @@ public sealed partial class MemoryManager
         catch (Exception ex)
 #pragma warning restore CA1031
         {
-            LogProviderFailed(_logger, _builtIn.Name, "prompt block", ex.GetType().Name);
+            LogProviderFailed(_logger, NameOf(_builtIn), "prompt block", ex.GetType().Name);
             return string.Empty;
         }
     }
@@ -198,11 +201,13 @@ public sealed partial class MemoryManager
             }
             else if (call.IsFaulted)
             {
-                LogProviderFailed(_logger, providers[index].Name, "recall", call.Exception.GetBaseException().GetType().Name);
+                var name = NameOf(providers[index]);
+                LogProviderFailed(_logger, name, "recall", call.Exception.GetBaseException().GetType().Name);
             }
             else
             {
-                LogProviderSlow(_logger, providers[index].Name, (long)RecallBudget.TotalMilliseconds);
+                var name = NameOf(providers[index]);
+                LogProviderSlow(_logger, name, (long)RecallBudget.TotalMilliseconds);
             }
         }
 
@@ -352,6 +357,8 @@ public sealed partial class MemoryManager
     {
         foreach (var provider in providers)
         {
+            // Read before the try: the catch below logs it, and a name that throws there would fault this task unseen.
+            var name = NameOf(provider);
             try
             {
                 using var limit = new CancellationTokenSource(_syncTimeout);
@@ -361,8 +368,24 @@ public sealed partial class MemoryManager
             catch (Exception ex)
 #pragma warning restore CA1031
             {
-                LogProviderFailed(_logger, provider.Name, "turn sync", ex.GetType().Name);
+                LogProviderFailed(_logger, name, "turn sync", ex.GetType().Name);
             }
+        }
+    }
+
+    /// <summary>The provider's name for a log line; a fixed word when the provider cannot say it.</summary>
+    /// <remarks>A faulty provider must not be able to break the code that reports its fault.</remarks>
+    private static string NameOf(IMemoryProvider provider)
+    {
+        try
+        {
+            return provider.Name ?? UnnamedProvider;
+        }
+#pragma warning disable CA1031 // A provider that cannot give its name is called by a fixed one.
+        catch (Exception)
+#pragma warning restore CA1031
+        {
+            return UnnamedProvider;
         }
     }
 
