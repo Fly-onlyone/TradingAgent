@@ -476,12 +476,12 @@ public sealed class MemoryAutoSaverTests : IDisposable
     }
 
     [Fact]
-    public async Task Switched_off_nothing_is_read_and_no_cursor_moves()
+    public async Task Switched_off_nothing_is_read_and_what_was_said_meanwhile_is_never_read()
     {
         Assert.True(_harness.Settings.GetValue(SettingKeys.MemoryAutoSave));
         _harness.Settings.SetValue(SettingKeys.MemoryAutoSave, false);
         var chat = NewChat("Off");
-        Say(chat, "I only trade spot.", "Noted.");
+        var skipped = Say(chat, "I only trade spot.", "Noted.");
         GoQuiet();
         _saver.Request(chat);
         _saver.RequestForTrade(chat, "BTC-USDT long closed with a loss of 3 % (-30) after 2 hours.");
@@ -489,14 +489,87 @@ public sealed class MemoryAutoSaverTests : IDisposable
         Assert.Equal(0, await RunAsync());
 
         Assert.Empty(_given);
-        Assert.Equal(0, _chats.Find(chat)!.Cursor);
         Assert.Equal(0, _harness.Count("SELECT count(*) FROM agent_sessions WHERE purpose = 'memory';"));
+        // The cursor passed what was said, and nobody read it.
+        Assert.Equal(skipped, _chats.Find(chat)!.Cursor);
 
-        // Switched on again: the chat is still unread, and it is read as any quiet chat, not for a trade.
+        // Switched on again: the chat written meanwhile is not sent to the model, however long it is quiet,
+        // and the requests made while saving was off are gone.
         _harness.Settings.SetValue(SettingKeys.MemoryAutoSave, true);
+        GoQuiet();
+        Assert.Equal(0, await RunAsync());
+        Assert.Empty(_given);
+        Assert.Empty(_harness.Memories.List(null, 10));
+
+        // What is said from now on is read, and only that.
+        var last = Say(chat, "I watch SOL and ETH.", "Noted, SOL and ETH.");
+        GoQuiet();
+        Replies("""{"memories":[{"category":"watchlist","content":"The user watches SOL and ETH."}]}""");
         Assert.Equal(1, await RunAsync());
-        Assert.DoesNotContain("<trade_outcome>", Assert.Single(_given).UserText, StringComparison.Ordinal);
+        var prompt = Assert.Single(_given).UserText;
+        Assert.Contains("<conversation>\nuser: I watch SOL and ETH.\nassistant: Noted, SOL and ETH.\n</conversation>", prompt, StringComparison.Ordinal);
+        Assert.DoesNotContain("spot", prompt, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(last, _chats.Find(chat)!.Cursor);
         Assert.Equal(MemoryOrigin.Auto, Assert.Single(_harness.Memories.List(null, 10)).Origin);
+    }
+
+    [Fact]
+    public async Task What_was_said_just_before_saving_is_switched_on_is_skipped_by_the_switch_itself()
+    {
+        // The service is running, so it hears the switch. Its own passes find nothing that is quiet.
+        await _saver.StartAsync(TestContext.Current.CancellationToken);
+        _harness.Settings.SetValue(SettingKeys.MemoryAutoSave, false);
+        var chat = NewChat("Just before");
+        var skipped = Say(chat, "I only trade spot.", "Noted.");
+
+        // No pass is waited for: a pass comes once a minute, and the user may flip the switch sooner.
+        _harness.Settings.SetValue(SettingKeys.MemoryAutoSave, true);
+        Assert.Equal(skipped, _chats.Find(chat)!.Cursor);
+
+        // Saved as on once more while it is on: what was said with saving on stays to be read.
+        var last = Say(chat, "I watch SOL and ETH.", "Noted, SOL and ETH.");
+        _harness.Settings.SetValue(SettingKeys.MemoryAutoSave, true);
+        Assert.Equal(skipped, _chats.Find(chat)!.Cursor);
+        await _saver.StopAsync(TestContext.Current.CancellationToken);
+
+        GoQuiet();
+        Replies("""{"memories":[{"category":"watchlist","content":"The user watches SOL and ETH."}]}""");
+        Assert.Equal(1, await RunAsync());
+
+        var prompt = Assert.Single(_given).UserText;
+        Assert.Contains("<conversation>\nuser: I watch SOL and ETH.\nassistant: Noted, SOL and ETH.\n</conversation>", prompt, StringComparison.Ordinal);
+        Assert.DoesNotContain("spot", prompt, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(last, _chats.Find(chat)!.Cursor);
+    }
+
+    [Fact]
+    public async Task Switched_off_in_the_middle_of_a_pass_the_chats_that_are_left_are_not_read()
+    {
+        var first = NewChat("First");
+        Say(first, "I only trade spot.", "Noted.");
+        // The chat that has waited longest is read first.
+        _harness.Clock.Now += TimeSpan.FromSeconds(5);
+        var second = NewChat("Second");
+        var skipped = Say(second, "I watch SOL and ETH.", "Noted.");
+        GoQuiet();
+        _harness.Run = (context, recorder, _) =>
+        {
+            _given.Add(context);
+            // The user switches saving off while the model reads the first chat.
+            _harness.Settings.SetValue(SettingKeys.MemoryAutoSave, false);
+            recorder.Text("""{"memories":[]}""");
+            return Task.FromResult(RunOutcome.Complete);
+        };
+
+        Assert.Equal(0, await RunAsync());
+
+        Assert.Contains("user: I only trade spot.", Assert.Single(_given).UserText, StringComparison.Ordinal);
+        Assert.Equal(0, _chats.Find(second)!.Cursor);
+
+        // The next pass finds saving off and moves the cursor of the chat nobody read.
+        Assert.Equal(0, await RunAsync());
+        Assert.Single(_given);
+        Assert.Equal(skipped, _chats.Find(second)!.Cursor);
     }
 
     [Fact]

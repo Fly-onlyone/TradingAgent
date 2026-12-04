@@ -404,6 +404,8 @@ public sealed partial class ShellApp : Application
         services.AddSingleton<MemoryAutoSaver>();
         services.AddSingleton<IMemoryAutoSave>(provider => provider.GetRequiredService<MemoryAutoSaver>());
         services.AddSingleton<IBackgroundService>(provider => provider.GetRequiredService<MemoryAutoSaver>());
+        services.AddSingleton<MemoryConsolidator>();
+        services.AddSingleton<IBackgroundService>(provider => provider.GetRequiredService<MemoryConsolidator>());
         services.AddSingleton<TradeLearner>();
         services.AddSingleton<IBackgroundService>(provider => provider.GetRequiredService<TradeLearner>());
         services.AddSingleton<PatternMiner>();

@@ -99,17 +99,68 @@ public sealed class MemoryCursorTests : IDisposable
     }
 
     [Fact]
-    public void Leftover_memory_runs_are_deleted_and_nothing_else()
+    public void Skipping_moves_every_chats_cursor_to_its_newest_message_also_one_still_being_written()
+    {
+        var quiet = _sessions.Create(title: "Quiet");
+        _messages.Append(quiet.Id, MessageRole.User, "I only trade spot.");
+        var answered = _messages.Append(quiet.Id, MessageRole.Assistant, "Noted.");
+        var busy = _sessions.Create(title: "Busy");
+        _messages.Append(busy.Id, MessageRole.User, "I never trade on Sundays.");
+        var reply = _messages.Append(busy.Id, MessageRole.Assistant, string.Empty, MessageStatus.Running);
+        var empty = _sessions.Create(title: "Nothing said");
+        var task = _sessions.Create(SessionKind.TaskRun, "Task: report", purpose: SessionPurpose.Task);
+        _messages.Append(task.Id, MessageRole.User, "This is a scheduled run of the task.");
+
+        Assert.Equal(2, _chats.SkipUnread());
+
+        Assert.Empty(_chats.Unread());
+        Assert.Equal(answered.Timestamp, _chats.Find(quiet.Id)!.Cursor);
+        Assert.Equal(0, _chats.Find(empty.Id)!.Cursor);
+        Assert.Equal(0, _temp.Scalar<long>("SELECT memory_saved_through FROM agent_sessions WHERE id = $id;", ("$id", task.Id)));
+
+        // The reply that was being written ends at the cursor, not after it: it answers what was skipped.
+        Assert.Equal(reply.Timestamp, _chats.Find(busy.Id)!.Cursor);
+        _messages.UpdateAssistantMessage(reply.Id, new AssistantMessageUpdate { Content = "No Sundays, then.", Status = MessageStatus.Complete });
+        Assert.Empty(_chats.Unread());
+        Assert.Empty(_chats.After(busy.Id, _chats.Find(busy.Id)!.Cursor, 40));
+
+        // Nothing new: nothing moves. What is typed afterwards is unread again.
+        Assert.Equal(0, _chats.SkipUnread());
+        _messages.Append(quiet.Id, MessageRole.User, "And I watch SOL.");
+        Assert.Equal(quiet.Id, Assert.Single(_chats.Unread()).SessionId);
+        Assert.Equal(["And I watch SOL."], _chats.After(quiet.Id, _chats.Find(quiet.Id)!.Cursor, 40).Select(line => line.Text));
+    }
+
+    [Theory]
+    [InlineData(SessionPurpose.Memory, SessionPurpose.Consolidation)]
+    [InlineData(SessionPurpose.Consolidation, SessionPurpose.Memory)]
+    public void Leftover_runs_of_one_kind_are_deleted_and_nothing_else(SessionPurpose purpose, SessionPurpose other)
     {
         var chat = _sessions.Create();
-        var leftover = _sessions.Create(SessionKind.Subagent, "Automatic memory saving", purpose: SessionPurpose.Memory);
+        var leftover = _sessions.Create(SessionKind.Subagent, "A hidden run", purpose: purpose);
         _messages.Append(leftover.Id, MessageRole.User, "A copy of a conversation.");
+        var running = _sessions.Create(SessionKind.Subagent, "The other hidden run", purpose: other);
 
-        Assert.Equal(1, _chats.DeleteLeftoverRuns());
+        Assert.Equal(1, _chats.DeleteLeftoverRuns(purpose));
 
         Assert.Null(_sessions.Get(leftover.Id));
         Assert.NotNull(_sessions.Get(chat.Id));
+        Assert.NotNull(_sessions.Get(running.Id));
         Assert.Equal(0, _temp.Scalar<long>("SELECT count(*) FROM agent_session_messages;"));
+    }
+
+    [Theory]
+    [InlineData(SessionPurpose.Chat)]
+    [InlineData(SessionPurpose.Task)]
+    [InlineData(SessionPurpose.Discovery)]
+    [InlineData(SessionPurpose.Import)]
+    public void Sessions_the_user_keeps_are_never_deleted_as_leftovers(SessionPurpose purpose)
+    {
+        var session = _sessions.Create(purpose: purpose);
+
+        Assert.Throws<ArgumentOutOfRangeException>(() => _chats.DeleteLeftoverRuns(purpose));
+
+        Assert.NotNull(_sessions.Get(session.Id));
     }
 
     [Fact]

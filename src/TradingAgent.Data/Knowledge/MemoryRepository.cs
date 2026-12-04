@@ -33,8 +33,9 @@ public sealed record Memory(
 
 /// <summary>The agent's memories: what it keeps between conversations.</summary>
 /// <remarks>
-/// <see cref="Add"/> and <see cref="Update"/> are the only ways a text becomes a memory, and both ask
-/// <see cref="MemoryGuard"/> first. A new writer therefore cannot forget the check.
+/// <see cref="Add"/>, <see cref="AddReplacing"/> and <see cref="Update"/> are the only ways a text
+/// becomes a memory, and all ask <see cref="MemoryGuard"/> first. A new writer therefore cannot forget
+/// the check.
 /// </remarks>
 public sealed class MemoryRepository(Database database, TimeProvider time)
 {
@@ -45,6 +46,12 @@ public sealed class MemoryRepository(Database database, TimeProvider time)
 
     private const string Columns =
         "m.id, m.category, m.content, m.tags, m.origin, m.pinned, m.created_at, m.updated_at, m.expires_at, m.replaced_at, m.replaced_by, m.seen_at";
+
+    private const string InsertSql =
+        """
+        INSERT INTO agent_memories (id, category, content, tags, origin, session_id, expires_at, created_at, updated_at, seen_at)
+        VALUES ($id, $category, $content, $tags, $origin, $session, $expires, $now, $now, $seen);
+        """;
 
     public static IReadOnlyList<string> Categories { get; } =
         ["preference", "watchlist", "trading_context", "market_observation", "decision_rationale", "lesson", "general"];
@@ -73,40 +80,75 @@ public sealed class MemoryRepository(Database database, TimeProvider time)
         string? sessionId = null,
         long? expiresAt = null)
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(content);
-        Guard(content);
-        foreach (var tag in tags ?? [])
+        var memory = Checked(category, content, origin, tags, expiresAt);
+        database.Execute(InsertSql, InsertValues(memory, sessionId));
+        return memory;
+    }
+
+    /// <summary>
+    /// Stores a memory that takes the place of others, and marks each of those as replaced by it. Either
+    /// all of that happens or none of it. Null when one of <paramref name="replaced"/> is no longer as
+    /// given; nothing was written then.
+    /// </summary>
+    /// <param name="category">One of <see cref="Categories"/>; anything else becomes <see cref="DefaultCategory"/>.</param>
+    /// <param name="content">The text that says what the replaced memories said.</param>
+    /// <param name="origin">Who writes it.</param>
+    /// <param name="tags">A few words to find it by.</param>
+    /// <param name="replaced">The memories it replaces, as they were read when the replacement was planned.</param>
+    /// <param name="expiresAt">When it stops being true, in Unix milliseconds.</param>
+    /// <exception cref="MemoryRefusedException">The text or a tag may not be stored; the message says why. Nothing was written.</exception>
+    /// <remarks>
+    /// <para>
+    /// The plan was made a while ago: a model was asked in between. A memory that was edited, pinned,
+    /// replaced or deleted since, or whose time is up, is not the memory the plan was made for. Each one
+    /// is therefore marked only while it still has the text and the time of its last change it was read
+    /// with, is not pinned and is in use. When one of them is not, the whole replacement is taken back,
+    /// the new memory with it: a new memory next to half of the old ones would say things twice.
+    /// </para>
+    /// <para>
+    /// One transaction, which holds the write lock from its first statement, so nobody changes a row
+    /// between the check and the mark. Nothing is deleted: <see cref="Restore"/> brings each old memory
+    /// back until <see cref="PurgeReplaced"/> removes it.
+    /// </para>
+    /// </remarks>
+    public Memory? AddReplacing(
+        string category,
+        string content,
+        MemoryOrigin origin,
+        IReadOnlyList<string>? tags,
+        IReadOnlyList<Memory> replaced,
+        long? expiresAt = null)
+    {
+        ArgumentNullException.ThrowIfNull(replaced);
+        if (replaced.Count == 0)
         {
-            // A tag is searched and shown like the text, so it is held to the same rule.
-            Guard(tag);
+            throw new ArgumentException("A replacement must replace at least one memory.", nameof(replaced));
         }
 
-        var now = time.GetUtcNow();
-        var memory = new Memory(
-            Ids.NewId(now),
-            Normalize(category),
-            Cut(content),
-            [.. tags ?? []],
-            origin,
-            Pinned: false,
-            now.ToUnixTimeMilliseconds(),
-            now.ToUnixTimeMilliseconds(),
-            expiresAt,
-            SeenAt: origin == MemoryOrigin.User ? now.ToUnixTimeMilliseconds() : null);
-        database.Execute(
-            """
-            INSERT INTO agent_memories (id, category, content, tags, origin, session_id, expires_at, created_at, updated_at, seen_at)
-            VALUES ($id, $category, $content, $tags, $origin, $session, $expires, $now, $now, $seen);
-            """,
-            ("$id", memory.Id),
-            ("$category", memory.Category),
-            ("$content", memory.Content),
-            ("$tags", JsonText.List(memory.Tags)),
-            ("$origin", MemoryWire.Name(origin)),
-            ("$session", sessionId),
-            ("$expires", expiresAt),
-            ("$now", memory.CreatedAt),
-            ("$seen", memory.SeenAt));
+        var memory = Checked(category, content, origin, tags, expiresAt);
+        using var connection = database.Open();
+        using var transaction = connection.BeginTransaction();
+        Run(connection, transaction, InsertSql, InsertValues(memory, sessionId: null));
+        foreach (var old in replaced)
+        {
+            var marked = Run(
+                connection,
+                transaction,
+                """
+                UPDATE agent_memories SET replaced_at = $now, replaced_by = $by
+                WHERE id = $id AND replaced_at IS NULL AND pinned = 0
+                  AND updated_at = $updated AND content = $content
+                  AND (expires_at IS NULL OR expires_at > $now);
+                """,
+                [("$id", old.Id), ("$by", memory.Id), ("$updated", old.UpdatedAt), ("$content", old.Content), ("$now", memory.CreatedAt)]);
+            if (marked != 1)
+            {
+                transaction.Rollback();
+                return null;
+            }
+        }
+
+        transaction.Commit();
         return memory;
     }
 
@@ -225,6 +267,38 @@ public sealed class MemoryRepository(Database database, TimeProvider time)
             ("$limit", limit));
     }
 
+    /// <summary>
+    /// The memories in use that are not pinned, were written by one of <paramref name="origins"/> and
+    /// are at most <paramref name="maxCharacters"/> long, the most recently changed first.
+    /// </summary>
+    /// <remarks>
+    /// For a caller that may rewrite memories by itself. A pinned memory is never among them: the user
+    /// said it must stay as it is. Which origins may be rewritten is the caller's decision, and it has
+    /// to name them: there is no "all".
+    /// </remarks>
+    public IReadOnlyList<Memory> ListUnpinned(IReadOnlyCollection<MemoryOrigin> origins, int maxCharacters, int limit)
+    {
+        ArgumentNullException.ThrowIfNull(origins);
+        if (origins.Count == 0)
+        {
+            return [];
+        }
+
+        var names = origins.Select((origin, index) => ($"$o{index}", (object?)MemoryWire.Name(origin))).ToList();
+        return database.Query(
+            $"""
+             SELECT {Columns} FROM agent_memories AS m
+             WHERE m.pinned = 0 AND m.replaced_at IS NULL
+               AND (m.expires_at IS NULL OR m.expires_at > $now)
+               AND length(m.content) <= $most
+               AND m.origin IN ({string.Join(", ", names.Select(name => name.Item1))})
+             ORDER BY m.updated_at DESC, m.seq DESC
+             LIMIT $limit;
+             """,
+            Read,
+            [.. names, ("$now", time.GetUtcNow().ToUnixTimeMilliseconds()), ("$most", maxCharacters), ("$limit", limit)]);
+    }
+
     /// <summary>The memories that were replaced and not purged yet, the latest replacement first.</summary>
     public IReadOnlyList<Memory> ListReplaced(int limit) =>
         database.Query(
@@ -251,6 +325,54 @@ public sealed class MemoryRepository(Database database, TimeProvider time)
         database.Execute(
             "DELETE FROM agent_memories WHERE replaced_at IS NOT NULL AND replaced_at < $cutoff;",
             ("$cutoff", cutoffMs));
+
+    private static (string Name, object? Value)[] InsertValues(Memory memory, string? sessionId) =>
+    [
+        ("$id", memory.Id),
+        ("$category", memory.Category),
+        ("$content", memory.Content),
+        ("$tags", JsonText.List(memory.Tags)),
+        ("$origin", MemoryWire.Name(memory.Origin)),
+        ("$session", sessionId),
+        ("$expires", memory.ExpiresAt),
+        ("$now", memory.CreatedAt),
+        ("$seen", memory.SeenAt),
+    ];
+
+    private static int Run(SqliteConnection connection, SqliteTransaction transaction, string sql, (string Name, object? Value)[] parameters)
+    {
+        using var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = sql;
+        DatabaseQueries.Bind(command, parameters);
+        return command.ExecuteNonQuery();
+    }
+
+    /// <summary>A new memory that passed <see cref="MemoryGuard"/>, not stored yet.</summary>
+    /// <exception cref="MemoryRefusedException">The text or a tag may not be stored.</exception>
+    private Memory Checked(string category, string content, MemoryOrigin origin, IReadOnlyList<string>? tags, long? expiresAt)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(content);
+        Guard(content);
+        foreach (var tag in tags ?? [])
+        {
+            // A tag is searched and shown like the text, so it is held to the same rule.
+            Guard(tag);
+        }
+
+        var now = time.GetUtcNow();
+        return new Memory(
+            Ids.NewId(now),
+            Normalize(category),
+            Cut(content),
+            [.. tags ?? []],
+            origin,
+            Pinned: false,
+            now.ToUnixTimeMilliseconds(),
+            now.ToUnixTimeMilliseconds(),
+            expiresAt,
+            SeenAt: origin == MemoryOrigin.User ? now.ToUnixTimeMilliseconds() : null);
+    }
 
     private static void Guard(string text)
     {

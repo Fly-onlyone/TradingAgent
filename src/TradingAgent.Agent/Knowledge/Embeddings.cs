@@ -710,7 +710,11 @@ public sealed partial class KnowledgeSearch(
     /// </summary>
     internal static double Likeness(string one, string other) => Jaccard(WordsOf(one), WordsOf(other));
 
-    private static HashSet<string> WordsOf(string text)
+    /// <summary>
+    /// The different words of a text, in lower case: every run of letters and digits. The splitter
+    /// behind <see cref="Likeness"/>, for a caller that must compare the same way.
+    /// </summary>
+    internal static HashSet<string> WordsOf(string text)
     {
         var words = new HashSet<string>(StringComparer.Ordinal);
         var start = -1;

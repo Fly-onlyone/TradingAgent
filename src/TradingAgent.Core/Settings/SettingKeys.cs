@@ -94,6 +94,15 @@ public static class SettingKeys
     /// </summary>
     public static readonly SettingKey<bool> MemoryAutoSave = new("memory.auto_save", true, Json.Boolean);
 
+    /// <summary>
+    /// True lets the app ask the model once a night which memories say the same thing, and merge them.
+    /// Off until the user switches it on: it costs a model call, and it rewrites what was remembered.
+    /// </summary>
+    public static readonly SettingKey<bool> MemoryConsolidationEnabled = new("memory.consolidation_enabled", false, Json.Boolean);
+
+    /// <summary>When the last consolidation got an answer from the model, in Unix milliseconds. One try a night.</summary>
+    public static readonly SettingKey<long?> MemoryConsolidationLastRunAt = new("memory.consolidation_last_run_at", null, Json.NullableInt64);
+
     // Strategy auto-discovery
     public static readonly SettingKey<bool> AutoDiscoverEnabled = new("auto_discover.enabled", false, Json.Boolean);
     public static readonly SettingKey<int> AutoDiscoverIntervalHours = new("auto_discover.interval_hours", 6, Json.Int32);

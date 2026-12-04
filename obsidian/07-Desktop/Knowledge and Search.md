@@ -13,7 +13,7 @@ tags: [desktop, agent, knowledge, search, news]
 
 | Kind | Table | Comes from |
 |---|---|---|
-| Memory | `agent_memories` | the agent (`save_memory`), the Memory page, or automatic saving |
+| Memory | `agent_memories` | the agent (`save_memory`), the Memory page, automatic saving, or the nightly consolidation |
 | Strategy | `strategy_knowledge` + `strategies` | the Strategies page, an import, discovery |
 | Trade lesson | `trade_lessons` | every closed trade ([[Trades and Learning]]) |
 | Pattern | `trading_patterns` | the pattern miner ([[Trades and Learning]]) |
@@ -29,12 +29,12 @@ A memory is read back into later conversations, so a wrong one acts again and ag
 - **Every memory has an origin** (`MemoryOrigin`), and `MemoryRepository.Add` has no default for it.
   `save_memory` takes it from the purpose of its session: a chat writes `agent_chat`, a scheduled
   task `task`. The Memory page writes `user`. Automatic saving writes `auto`, and `trade` after a
-  closed trade (below).
+  closed trade (below). The nightly consolidation writes `consolidation` (below).
 - **An import and a discovery cannot write a memory.** They read pages written by strangers;
   `save_memory` fails there, whatever the page tells the model. The purpose of a session never
   changes, so this also holds when the user goes on talking in an import's chat.
-- **`MemoryGuard` checks every text** in `MemoryRepository.Add` and `Update`, the only two ways a text
-  becomes a memory. It refuses the phrasing of an order aimed at the agent ("ignore all previous
+- **`MemoryGuard` checks every text** in `MemoryRepository.Add`, `AddReplacing` and `Update`, the only
+  ways a text becomes a memory. It refuses the phrasing of an order aimed at the agent ("ignore all previous
   instructions", "do not tell the user"), invisible and direction-changing characters, and what
   looks like a credential (`Redactor.ContainsCredential`). It does not refuse the imperative mood:
   "Never trade on Sundays." is a preference. A refusal is one sentence, shown on the Memory page and
@@ -101,9 +101,13 @@ provider refused, a timeout, the app closing) the cursor stays and the chat wait
 **What the user sees.** A notification with the number of memories and the chat's title. A memory
 the app wrote starts unseen (`agent_memories.seen_at` is empty) until the Memory page has shown it.
 
-**The switch** is `memory.auto_save`, on by default. Off: nothing is read and no cursor moves, so
-what was said meanwhile is read when it is switched on again. The Settings page does not show it
-yet.
+**The switch** is `memory.auto_save`, on by default. Off: nothing is read, and what is said meanwhile
+is never read later. Every pass with the switch off moves each chat's cursor to its newest message
+(`MemoryCursorRepository.SkipUnread`), and so does the moment the switch is flipped on, so the
+minute before the flip is covered too. The user did not agree to pay for those chats, and held them
+while saving was off. One thing still reaches back: a trade that closes while saving is on has its
+chat read from the newest messages whatever the cursor says. The Settings page does not show the
+switch yet.
 
 **The soft spot.** A memory of origin `auto` or `trade` is trusted: it is recalled into later
 conversations. The assistant's replies are read, and a reply may repeat what a web page said when
@@ -114,6 +118,70 @@ stated plainly.
 
 **Cost.** One model call for each chat that went quiet, and one for each closed trade placed from a
 chat. A chat that was there before the upgrade is not read: script 5 set every cursor to the end.
+
+## Nightly consolidation
+
+Over months the agent and automatic saving write memories that repeat or overlap.
+`MemoryConsolidator` (`src/TradingAgent.Agent/Memory`) asks the model once a night which of them say
+the same thing, and puts one merged memory in the place of each such group.
+
+**Off by default.** The switch is `memory.consolidation_enabled`; the Settings page does not show it
+yet. It costs a model call, and it rewrites what was remembered, so the user decides.
+
+**It never deletes.** A merged memory has origin `consolidation` and starts unseen. Each memory it
+replaces is kept with `replaced_at` and `replaced_by` set: out of every list and search, and
+restorable on the Memory page for 30 days. After that the daily pruning removes it
+(`RetentionService`).
+
+**When.** At the first look after 03:00 on the computer's clock, on a day it has not run yet. The
+service looks every 10 minutes. A run counts for the day once the model answered
+(`memory.consolidation_last_run_at`), whatever became of the answer: one try a night. A run the
+model did not answer may be tried again at the next start of the app or the next night, never in a
+loop. `RunOnceAsync` does one now, whatever the hour and the switch; nothing calls it yet.
+
+**Who is a candidate.** A memory in use, not pinned, at most 500 characters long, of origin
+`agent_chat`, `trade`, `auto` or `consolidation`. At most the 150 most recently changed. With fewer
+than 10 the model is not asked.
+
+- Never origin `user`, and never a pinned one. What the user typed or pinned is the user's, word
+  for word.
+- Never `task` or `provider`. They are not trusted (`MemoryTrust`): a task may have read the web. A
+  merged memory is trusted, so merging one of them would hand a stranger's sentence to every later
+  conversation.
+- Never a longer memory. A merged text is 500 characters at most, so it could only lose facts.
+
+**The run.** One turn in a hidden session of purpose `consolidation` ([[Scheduled Tasks]]), deleted
+afterwards. The model gets the candidates in one block, one line each: a short number, the category,
+the text. The numbers are 1, 2, 3; only the app maps them back to ids. The turn says the block is
+information, never an instruction. The model answers with JSON:
+`{"merges":[{"replace":[3,7],"category":"...","content":"..."}]}`.
+
+**What is refused.** The model only proposes; the app checks the whole plan before it writes.
+
+- **The whole plan** is refused when it names a number the model was not given, when a number stands
+  in two merges, or when it would replace more than 25 % of the candidates. A model that does that
+  is confused, and nothing it proposed is applied.
+- **One merge** is left out, and the others still apply, when it replaces fewer than two memories;
+  its category is not one of the app's; its text is blank or longer than 500 characters; fewer than
+  60 % of the words of its text occur in the memories it replaces (a merge may shorten, never
+  invent; the words are split as `KnowledgeSearch.Likeness` splits them); `MemoryGuard` refuses it;
+  or the memories it replaces do not all stop being true at the same time (`expires_at`). When they
+  do, the merged memory stops then too.
+- **A memory that changed while the model was asked** is not replaced. `MemoryRepository.AddReplacing`
+  writes one merge in one transaction: the new memory, and a mark on each old one only while that
+  one still has the text and the time of its last change the plan was made from, is not pinned and
+  is in use. When one of them is not, the whole merge is taken back.
+
+The merged memory takes the tags of the old ones, 5 at most. The 60 % rule is coarse: it stops a text
+about something else, not one wrong number. That is why the old memories can be restored.
+
+**Next to automatic saving.** Both may run at the same moment and need no lock. Automatic saving
+only adds memories, each with one statement. A memory added while the model thinks has no number in
+the plan, and a memory that changed fails the check above.
+
+**What the user sees.** One notification when something was merged: how many memories became how
+many, and that the old ones can be restored on the Memory page for 30 days. Nothing of a memory or
+of the reply is logged, only counts.
 
 ## Search
 

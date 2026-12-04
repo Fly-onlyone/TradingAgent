@@ -98,14 +98,44 @@ public sealed class MemoryCursorRepository(Database database)
             ("$through", through)) > 0;
 
     /// <summary>
-    /// Deletes the hidden sessions a memory run left behind when the app stopped in the middle of it.
-    /// Returns how many.
+    /// Moves the cursor of every chat to its newest message, so that nothing said until now is ever
+    /// read for memories. Returns how many cursors moved.
     /// </summary>
     /// <remarks>
-    /// Such a session holds a copy of part of a chat and no screen shows it, so nobody else would ever
-    /// remove it. Call it only while no memory run is going on.
+    /// For the time automatic saving is switched off. The newest message counts also while it is a
+    /// reply that is still being written: it answers what was said while saving was off, and it keeps
+    /// the time it was started at, so it ends at the cursor and not after it. A cursor never moves back.
     /// </remarks>
-    public int DeleteLeftoverRuns() => database.Execute("DELETE FROM agent_sessions WHERE purpose = 'memory';");
+    public int SkipUnread() =>
+        database.Execute(
+            """
+            UPDATE agent_sessions
+            SET memory_saved_through = (SELECT max(m.timestamp) FROM agent_session_messages AS m WHERE m.session_id = agent_sessions.id)
+            WHERE purpose = 'chat'
+              AND memory_saved_through < (SELECT max(m.timestamp) FROM agent_session_messages AS m WHERE m.session_id = agent_sessions.id);
+            """);
+
+    /// <summary>
+    /// Deletes the hidden sessions that runs of one kind left behind when the app stopped in the middle
+    /// of one. Returns how many.
+    /// </summary>
+    /// <param name="purpose">
+    /// <see cref="SessionPurpose.Memory"/> or <see cref="SessionPurpose.Consolidation"/>. Any other
+    /// purpose is refused: its sessions are the user's to keep.
+    /// </param>
+    /// <remarks>
+    /// Such a session holds a copy of part of a chat or of the memories, and no screen shows it, so
+    /// nobody else would ever remove it. Call it only while no run of that kind is going on.
+    /// </remarks>
+    public int DeleteLeftoverRuns(SessionPurpose purpose)
+    {
+        if (purpose is not (SessionPurpose.Memory or SessionPurpose.Consolidation))
+        {
+            throw new ArgumentOutOfRangeException(nameof(purpose), purpose, "Only the hidden runs of memory saving and consolidation are leftovers.");
+        }
+
+        return database.Execute("DELETE FROM agent_sessions WHERE purpose = $purpose;", ("$purpose", AgentWire.Name(purpose)));
+    }
 
     private static ChatToRead ReadChat(SqliteDataReader reader) => new(
         reader.GetString(0),
