@@ -135,14 +135,26 @@ one that ends late (`MemoryViewModel.Settled` is what a test waits for). Each ro
 memory (`MemoryItemViewModel.OriginWords`) and carries a pin mark; "Pin" / "Unpin" pins the chosen
 one, and pinned memories come first in the list. The filter value "replaced" lists the memories
 another one replaced, with the time of the replacement and a "Restore" button; add, save, delete and
-pin are off there.
+pin are off there; the details of a replaced memory quote the first 80 characters of the memory that
+took its place, when that one still exists. The origin words are full phrases ("saved automatically
+from a chat", "saved after a closed trade", "merged from older memories").
+
+A memory the user has not seen (`SeenAt` empty: saved by the app, not typed) carries a "new" chip, and
+the page says "3 new since you last looked" under the header. `Activate()` fixes the new ones of the
+visit; showing them marks them seen off the UI thread (`MemoryViewModel.SeenSettled`), but they keep
+the chip until the next visit. Building the page at start-up marks nothing, and a memory hidden by the
+filter or the search stays new until it is shown.
+
 The old Tasks page had one task; this app has many, so the list is new. Its tile for the success
 rate was a ring and the one for the next run counted down; here both are figures.
 
 ## Settings, Admin, Diagnostics
 
 Settings has the emergency stop above everything, then four tabs: Agent & Exchange, Automation,
-Notifications, Appearance. Appearance has the four themes and the three switches of the look. Admin
+Notifications, Appearance. Automation has a "Memory" group with two switches, saved at once like
+the rest of the page: "Save memories from chats automatically" (`memory.auto_save`, on by default)
+and "Tidy up memories every night" (`memory.consolidation_enabled`, off by default); each says what
+it costs, one model call. Appearance has the four themes and the three switches of the look. Admin
 keeps its four tabs; restoring a backup and deleting a kind of data ask in a `Dialog` over the page.
 Diagnostics, which the previous UI did not have, shows its facts as cards of label and value.
 

@@ -26,7 +26,7 @@ public sealed class AutomationNamesTests
         Check(new NewsView(), "Search news", "Source name", "Feed address");
         Check(new SettingsView(), "Emergency stop", "Provider", "Sign-in", "Model", "Effort", "Largest position", "Default stop-loss",
             "Default take-profit", "Look for strategies on a schedule", "Hours between two searches", "Measure past signals on a schedule",
-            "Instruments to measure", "Show desktop notifications", "Orders filled, cancelled or not placed", "Risk alerts",
+            "Instruments to measure", "Save memories from chats automatically", "Tidy up memories every night", "Show desktop notifications", "Orders filled, cancelled or not placed", "Risk alerts",
             "Scheduled tasks finished or failed", "Send notifications by email too", "SMTP server", "SMTP port", "SMTP user name", "Sender address",
             "Receiver address", "Encrypt the connection", "Background effects", "Reduced motion", "Keep the sidebar open");
         Check(new AdminView(), "Log level", "Search the log");

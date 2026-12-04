@@ -514,6 +514,23 @@ public sealed class SettingsViewModelTests : IDisposable
         Assert.False(_agent.Settings.GetValue(SettingKeys.NotifyTradeExecutions));
     }
 
+    [Fact]
+    public void The_two_memory_switches_read_and_write_their_settings()
+    {
+        var page = NewPage();
+        Assert.True(page.MemoryAutoSave);
+        Assert.False(page.MemoryConsolidation);
+
+        page.MemoryAutoSave = false;
+        page.MemoryConsolidation = true;
+        Assert.False(_agent.Settings.GetValue(SettingKeys.MemoryAutoSave));
+        Assert.True(_agent.Settings.GetValue(SettingKeys.MemoryConsolidationEnabled));
+
+        var reopened = NewPage();
+        Assert.False(reopened.MemoryAutoSave);
+        Assert.True(reopened.MemoryConsolidation);
+    }
+
     private SettingsViewModel NewPage() => new(_agent.Settings, _secrets, _kit);
 
     private sealed class MemorySecrets : ISecretStore

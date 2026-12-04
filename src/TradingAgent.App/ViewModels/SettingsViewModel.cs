@@ -136,6 +136,8 @@ internal sealed partial class SettingsViewModel : PageViewModel
         PatternSymbols = string.Join(", ", settings.GetValue(SettingKeys.PatternMiningSymbols));
         AutoDiscover = settings.GetValue(SettingKeys.AutoDiscoverEnabled);
         AutoDiscoverHours = settings.GetValue(SettingKeys.AutoDiscoverIntervalHours);
+        MemoryAutoSave = settings.GetValue(SettingKeys.MemoryAutoSave);
+        MemoryConsolidation = settings.GetValue(SettingKeys.MemoryConsolidationEnabled);
         _loading = false;
         ShowTradingMode();
     }
@@ -254,6 +256,14 @@ internal sealed partial class SettingsViewModel : PageViewModel
     /// <summary>True while the app measures on a schedule what past price signals were worth.</summary>
     [ObservableProperty]
     public partial bool PatternMining { get; set; }
+
+    /// <summary>True while a chat that went quiet is read for memories about the user.</summary>
+    [ObservableProperty]
+    public partial bool MemoryAutoSave { get; set; }
+
+    /// <summary>True while the app merges memories that say the same thing, once a night.</summary>
+    [ObservableProperty]
+    public partial bool MemoryConsolidation { get; set; }
 
     /// <summary>The instruments measured, separated by commas. Empty means BTC-USDT and ETH-USDT.</summary>
     [ObservableProperty]
@@ -376,6 +386,10 @@ internal sealed partial class SettingsViewModel : PageViewModel
 
     partial void OnPatternSymbolsChanged(string value) =>
         Store(SettingKeys.PatternMiningSymbols, value.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
+
+    partial void OnMemoryAutoSaveChanged(bool value) => Store(SettingKeys.MemoryAutoSave, value);
+
+    partial void OnMemoryConsolidationChanged(bool value) => Store(SettingKeys.MemoryConsolidationEnabled, value);
 
     partial void OnAutoDiscoverChanged(bool value) => Store(SettingKeys.AutoDiscoverEnabled, value);
 

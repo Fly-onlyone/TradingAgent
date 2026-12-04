@@ -161,6 +161,20 @@
               <Separator />
 
               <StackPanel Classes="group">
+                <TextBlock Classes="h6" Text="Memory" />
+                <ToggleSwitch IsChecked="{Binding MemoryAutoSave}" AutomationProperties.Name="Save memories from chats automatically"
+                              OnContent="Save memories from chats automatically" OffContent="Save memories from chats automatically" />
+                <TextBlock Classes="hint"
+                           Text="After a chat goes quiet for ten minutes, the app asks the model once what the chat said about you and saves it as memories. Each time costs one model call. They appear on the Memory page marked new, where you can edit or delete them. While this is off, chats are not read, also not later." />
+                <ToggleSwitch IsChecked="{Binding MemoryConsolidation}" AutomationProperties.Name="Tidy up memories every night"
+                              OnContent="Tidy up memories every night" OffContent="Tidy up memories every night" />
+                <TextBlock Classes="hint"
+                           Text="Once a night the app asks the model which memories say the same thing and merges them. Nothing is deleted: replaced memories can be restored on the Memory page for 30 days. Memories you typed or pinned are never touched. It costs one model call a night." />
+              </StackPanel>
+
+              <Separator />
+
+              <StackPanel Classes="group">
                 <TextBlock Classes="h6" Text="Past price signals" />
                 <ToggleSwitch IsChecked="{Binding PatternMining}" AutomationProperties.Name="Measure past signals on a schedule"
                               OnContent="The app measures past signals on a schedule" OffContent="The app measures past signals on a schedule" />
