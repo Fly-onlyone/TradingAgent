@@ -9,12 +9,15 @@ using Microsoft.Extensions.Logging.Abstractions;
 using TradingAgent.Agent.Atk;
 using TradingAgent.Agent.Cli;
 using TradingAgent.Agent.Mcp;
+using TradingAgent.Agent.Memory;
+using TradingAgent.Agent.Memory.Mem0;
 using TradingAgent.Agent.Runs;
 using TradingAgent.Agent.Tools;
 using TradingAgent.App.ViewModels;
 using TradingAgent.App.Views;
 using TradingAgent.Core;
 using TradingAgent.Core.Hosting;
+using TradingAgent.Core.Memory;
 using TradingAgent.Core.Secrets;
 using TradingAgent.Core.Settings;
 using Xunit;
@@ -79,6 +82,26 @@ public sealed class ShellTests : IDisposable
         Assert.DoesNotContain(tools, name => name.StartsWith(AtkToolCatalog.Prefix, StringComparison.Ordinal));
         Assert.False(Directory.Exists(_paths.TradeKitHomeDirectory));
         Assert.StartsWith(_paths.DataDirectory, _paths.TradeKitHomeDirectory, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void The_memory_kit_is_one_service_beside_the_built_in_memory_and_tells_the_auto_saver()
+    {
+        using var services = ShellApp.BuildServices(_info, _paths);
+
+        var kit = services.GetRequiredService<Mem0Service>();
+        var manager = services.GetRequiredService<MemoryManager>();
+
+        Assert.Same(kit, manager.Outside);
+        Assert.IsType<BuiltInMemoryProvider>(manager.BuiltIn);
+        Assert.Contains(kit, services.GetServices<IBackgroundService>());
+        Assert.Same(kit, services.GetRequiredService<IChatFactExtraction>());
+        Assert.IsType<InMemoryProviderLedger>(services.GetRequiredService<IMemoryProviderLedger>());
+        // Off until the user switches it on, and resolving the graph starts nothing.
+        Assert.Equal(ProviderStatus.Stopped, kit.Status);
+        Assert.False(kit.ExtractsFromChats);
+        Assert.False(Directory.Exists(_paths.MemoryKitDirectory));
+        Assert.StartsWith(_paths.DataDirectory, _paths.MemoryKitDirectory, StringComparison.Ordinal);
     }
 
     [Theory]

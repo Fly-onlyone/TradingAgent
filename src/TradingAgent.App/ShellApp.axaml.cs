@@ -13,6 +13,7 @@ using TradingAgent.Agent.Atk;
 using TradingAgent.Agent.Cli;
 using TradingAgent.Agent.Knowledge;
 using TradingAgent.Agent.Memory;
+using TradingAgent.Agent.Memory.Mem0;
 using TradingAgent.Agent.Models;
 using TradingAgent.Agent.News;
 using TradingAgent.Agent.Orders;
@@ -327,11 +328,28 @@ public sealed partial class ShellApp : Application
         services.AddSingleton<EmbeddingIndexer>();
         services.AddSingleton<KnowledgeSearch>();
         // Memory for a run: the block of the system prompt and what is recalled for a message. The
-        // built-in provider is the only one; an outside provider would be added to the manager here.
+        // built-in provider comes first; the memory kit stands beside it while the user has it switched
+        // on, and runs as a background service of its own.
         services.AddSingleton<BuiltInMemoryProvider>();
+        services.AddSingleton<IMemoryProviderLedger, InMemoryProviderLedger>();
+        services.AddSingleton<IMemoryKitLauncher>(provider => new MemoryKitLauncher(
+            AppContext.BaseDirectory,
+            info.IsDevelopmentBuild,
+            paths.MemoryKitDirectory,
+            provider.GetRequiredService<IChildProcessJob>(),
+            provider.GetRequiredService<ILogger<MemoryKitLauncher>>()));
+        services.AddSingleton(provider => new Mem0Service(
+            provider.GetRequiredService<IMemoryKitLauncher>(),
+            provider.GetRequiredService<ISettingsStore>(),
+            provider.GetRequiredService<IMemoryProviderLedger>(),
+            info,
+            provider.GetRequiredService<TimeProvider>(),
+            provider.GetRequiredService<ILogger<Mem0Service>>()));
+        services.AddSingleton<IChatFactExtraction>(provider => provider.GetRequiredService<Mem0Service>());
         services.AddSingleton(provider => new MemoryManager(
             provider.GetRequiredService<BuiltInMemoryProvider>(),
-            provider.GetRequiredService<ILogger<MemoryManager>>()));
+            provider.GetRequiredService<ILogger<MemoryManager>>(),
+            provider.GetRequiredService<Mem0Service>()));
         services.AddSingleton(provider => new BraveSearchClient(
             new HttpClient { Timeout = _webTimeout },
             () => provider.GetRequiredService<ISecretStore>().Reveal(SecretNames.BraveSearchApiKey)));
@@ -396,6 +414,8 @@ public sealed partial class ShellApp : Application
         services.AddSingleton<OrderMirror>();
         services.AddSingleton<IBackgroundService>(provider => provider.GetRequiredService<OrderMirror>());
         services.AddSingleton<IBackgroundService>(provider => provider.GetRequiredService<EmbeddingIndexer>());
+        // Before the auto-saver, which asks it whether it extracts from chats.
+        services.AddSingleton<IBackgroundService>(provider => provider.GetRequiredService<Mem0Service>());
         services.AddSingleton<IBackgroundService>(provider => provider.GetRequiredService<NewsCrawler>());
         services.AddSingleton<AgentTaskScheduler>();
         services.AddSingleton<IBackgroundService>(provider => provider.GetRequiredService<AgentTaskScheduler>());

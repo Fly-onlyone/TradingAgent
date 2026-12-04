@@ -103,6 +103,21 @@ public static class SettingKeys
     /// <summary>When the last consolidation got an answer from the model, in Unix milliseconds. One try a night.</summary>
     public static readonly SettingKey<long?> MemoryConsolidationLastRunAt = new("memory.consolidation_last_run_at", null, Json.NullableInt64);
 
+    /// <summary>
+    /// The memory service that stands beside the app's own memory: <c>none</c>, or <c>mem0</c> (the memory
+    /// kit, a program on this computer). Off until the user picks one.
+    /// </summary>
+    public static readonly SettingKey<string> MemoryProvider = new("memory.provider", "none", Json.String);
+
+    /// <summary>
+    /// The address of the chat model the memory service extracts facts with, an OpenAI-compatible server
+    /// on this computer. Empty: no facts are extracted from chats.
+    /// </summary>
+    public static readonly SettingKey<string> MemoryProviderChatUrl = new("memory.provider_chat_url", string.Empty, Json.String);
+
+    /// <summary>The model of that server. Both this and the address are needed for extraction.</summary>
+    public static readonly SettingKey<string> MemoryProviderChatModel = new("memory.provider_chat_model", string.Empty, Json.String);
+
     // Strategy auto-discovery
     public static readonly SettingKey<bool> AutoDiscoverEnabled = new("auto_discover.enabled", false, Json.Boolean);
     public static readonly SettingKey<int> AutoDiscoverIntervalHours = new("auto_discover.interval_hours", 6, Json.Int32);

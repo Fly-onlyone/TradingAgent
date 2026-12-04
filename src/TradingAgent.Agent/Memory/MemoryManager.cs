@@ -60,12 +60,22 @@ public sealed partial class MemoryManager
     private IMemoryProvider? _outside;
     private Task _pending = Task.CompletedTask;
 
-    public MemoryManager(IMemoryProvider builtIn, ILogger<MemoryManager> logger)
+    /// <param name="builtIn">The app's own provider. It is always asked, and its answer comes first.</param>
+    /// <param name="logger">Receives failures by kind. Never text.</param>
+    /// <param name="outside">
+    /// The outside provider, when one is set up; null for none. It is asked only while it is available and
+    /// ready (<see cref="AddOutside"/>).
+    /// </param>
+    public MemoryManager(IMemoryProvider builtIn, ILogger<MemoryManager> logger, IMemoryProvider? outside = null)
     {
         ArgumentNullException.ThrowIfNull(builtIn);
         ArgumentNullException.ThrowIfNull(logger);
         _builtIn = builtIn;
         _logger = logger;
+        if (outside is not null)
+        {
+            AddOutside(outside);
+        }
     }
 
     /// <summary>How long <see cref="RecallAsync"/> waits. Tests set a shorter time.</summary>
@@ -253,6 +263,7 @@ public sealed partial class MemoryManager
         {
             foreach (var answer in answers)
             {
+                // The one rule for every provider: an item not marked as trusted never enters the block.
                 if (position >= answer.Count || lines.Count == RecallLimit || answer[position] is not { Trusted: true } item)
                 {
                     continue;
