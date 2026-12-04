@@ -100,8 +100,21 @@ internal sealed class FakeMemoryProvider(string name = "fake") : IMemoryProvider
         return Recall(request, cancellationToken);
     }
 
-    public Task<IReadOnlyList<RecalledItem>> SearchAsync(MemorySearchRequest request, CancellationToken cancellationToken) =>
-        Task.FromResult<IReadOnlyList<RecalledItem>>([]);
+    /// <summary>What a search answers. The default finds nothing.</summary>
+    public Func<MemorySearchRequest, CancellationToken, Task<IReadOnlyList<RecalledItem>>> Search { get; set; } =
+        (_, _) => Task.FromResult<IReadOnlyList<RecalledItem>>([]);
+
+    public List<MemorySearchRequest> Searches { get; } = [];
+
+    public Task<IReadOnlyList<RecalledItem>> SearchAsync(MemorySearchRequest request, CancellationToken cancellationToken)
+    {
+        lock (Searches)
+        {
+            Searches.Add(request);
+        }
+
+        return Search(request, cancellationToken);
+    }
 
     public Task SyncTurnAsync(TurnRecord turn, CancellationToken cancellationToken)
     {

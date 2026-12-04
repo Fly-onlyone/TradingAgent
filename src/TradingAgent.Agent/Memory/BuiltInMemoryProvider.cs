@@ -137,9 +137,6 @@ public sealed class BuiltInMemoryProvider(MemoryRepository memories, KnowledgeSe
         KnowledgeIndex.Find(KnowledgeKinds.Strategy)!,
     ];
 
-    private static readonly HashSet<string> _trustedMemoryOrigins =
-        [.. Enum.GetValues<MemoryOrigin>().Where(MemoryTrust.IsTrusted).Select(MemoryWire.Name)];
-
     /// <summary>Never raised: the built-in provider is ready from the start and stays so.</summary>
     public event EventHandler? StatusChanged
     {
@@ -317,17 +314,8 @@ public sealed class BuiltInMemoryProvider(MemoryRepository memories, KnowledgeSe
         return hit with { Score = Math.Max(hit.Score, (double)shared / words.Count) };
     }
 
-    /// <summary>
-    /// True for text the user wrote, said in a chat, or that the app made from the user's own trades.
-    /// </summary>
-    private static bool IsTrusted(KnowledgeHit hit) => hit.Kind switch
-    {
-        KnowledgeKinds.Memory => hit.Origin is not null && _trustedMemoryOrigins.Contains(hit.Origin),
-        // The names StrategyRepository stores. An import and a discovery read pages written by strangers.
-        KnowledgeKinds.Strategy => hit.Origin is "user" or "agent_chat",
-        KnowledgeKinds.TradeLesson or KnowledgeKinds.Pattern => true,
-        _ => false,
-    };
+    /// <summary>The rule an outside provider is fed by too (<see cref="KnowledgeTrust"/>), so the two cannot differ.</summary>
+    private static bool IsTrusted(KnowledgeHit hit) => KnowledgeTrust.IsTrusted(hit.Kind, hit.Origin);
 
     private static RecalledItem ToItem(KnowledgeHit hit)
     {

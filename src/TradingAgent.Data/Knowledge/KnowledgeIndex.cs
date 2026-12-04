@@ -71,6 +71,12 @@ public sealed record KnowledgeHit(
 /// <summary>One thing that has no embedding yet, with the text to embed.</summary>
 public sealed record EmbeddingItem(string Id, string Text);
 
+/// <summary>One item in use, with the text the search indexes for it.</summary>
+/// <param name="Id">The item.</param>
+/// <param name="Text">Its short and its long text, one line apart: the text its embedding is made from.</param>
+/// <param name="Origin">Who wrote it, as stored; null for a kind that does not keep it.</param>
+public sealed record IndexedItem(string Id, string Text, string? Origin);
+
 /// <summary>One piece of a long text that has no embedding yet.</summary>
 /// <param name="Seq">The row of the piece in <c>search_chunks</c>.</param>
 /// <param name="Text">The text to embed.</param>
@@ -182,10 +188,16 @@ public sealed class KnowledgeIndex(Database database, TimeProvider time)
 
     /// <summary>
     /// Reads the items with these ids, in the given order, each with the score given for it. An id that is
-    /// gone is left out. An item that is out of use is read too: the caller got the ids from a search that
-    /// left those out.
+    /// gone is left out. An item that is out of use is read too, unless <paramref name="inUseOnly"/>: the
+    /// usual caller got the ids from a search that left those out.
     /// </summary>
-    public IReadOnlyList<KnowledgeHit> Load(KnowledgeKind kind, IReadOnlyList<(string Id, double Score)> ranked)
+    /// <param name="kind">What the items are.</param>
+    /// <param name="ranked">The ids, best first, with their scores.</param>
+    /// <param name="inUseOnly">
+    /// True to leave out what a search would not find (<see cref="KnowledgeKind.FilterSql"/>): for ids that
+    /// came from somewhere else than this index, such as an outside memory provider that may lag behind.
+    /// </param>
+    public IReadOnlyList<KnowledgeHit> Load(KnowledgeKind kind, IReadOnlyList<(string Id, double Score)> ranked, bool inUseOnly = false)
     {
         ArgumentNullException.ThrowIfNull(kind);
         ArgumentNullException.ThrowIfNull(ranked);
@@ -194,13 +206,14 @@ public sealed class KnowledgeIndex(Database database, TimeProvider time)
             return [];
         }
 
-        var parameters = ranked.Select((item, index) => ($"$p{index}", (object?)item.Id)).ToArray();
+        var parameters = ranked.Select((item, index) => ($"$p{index}", (object?)item.Id)).Append(("$now", Now())).ToArray();
         var found = database
             .Query(
                 $"""
                  SELECT t.id, {kind.TitleSql}, {kind.BodySql}, {kind.TimeSql}, {kind.FadesSql}, {kind.OriginSql}, {kind.PinnedSql}
                  FROM {kind.Table} AS t
-                 WHERE t.id IN ({string.Join(", ", parameters.Select(parameter => parameter.Item1))});
+                 WHERE t.id IN ({string.Join(", ", parameters.Take(ranked.Count).Select(parameter => parameter.Item1))})
+                   AND ({(inUseOnly ? kind.FilterSql : "1")});
                  """,
                 reader => (
                     Id: reader.GetString(0),
@@ -240,6 +253,28 @@ public sealed class KnowledgeIndex(Database database, TimeProvider time)
             reader => new EmbeddingItem(reader.GetString(0), reader.GetString(1)),
             ("$kind", kind.Name),
             ("$embedder", embedder),
+            ("$limit", limit));
+    }
+
+    /// <summary>
+    /// The items of a kind that a search may return, newest first, each with the text its embedding is
+    /// made from (<see cref="Pending"/>) and who wrote it.
+    /// </summary>
+    /// <param name="kind">What the items are.</param>
+    /// <param name="limit">The most items; a negative number for all.</param>
+    /// <remarks>Newest by the time the item's text is from (<see cref="KnowledgeKind.TimeSql"/>), so the newest news is the news a feed dated last.</remarks>
+    public IReadOnlyList<IndexedItem> InUse(KnowledgeKind kind, int limit)
+    {
+        ArgumentNullException.ThrowIfNull(kind);
+        return database.Query(
+            $"""
+             SELECT t.id, {kind.TitleSql} || char(10) || {kind.BodySql}, {kind.OriginSql} FROM {kind.Table} AS t
+             WHERE ({kind.FilterSql})
+             ORDER BY {kind.TimeSql} DESC, t.seq DESC
+             LIMIT $limit;
+             """,
+            reader => new IndexedItem(reader.GetString(0), reader.GetString(1), reader.Text(2)),
+            ("$now", Now()),
             ("$limit", limit));
     }
 

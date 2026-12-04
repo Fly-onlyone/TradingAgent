@@ -51,6 +51,17 @@ public sealed partial class MemoryManager
     /// <summary>How long a turn waits for recall. After that it goes on without the block.</summary>
     public static readonly TimeSpan DefaultRecallBudget = TimeSpan.FromSeconds(1.5);
 
+    /// <summary>
+    /// How long a search the agent asked for waits for the outside provider. After that the built-in
+    /// results stand alone.
+    /// </summary>
+    /// <remarks>
+    /// Longer than recall's: the agent asked and waits for a tool anyway. Short enough that a provider
+    /// whose search reads ten thousand items one by one (about 2.8 s in the spike) does not slow every
+    /// search the agent makes.
+    /// </remarks>
+    public static readonly TimeSpan DefaultSearchBudget = TimeSpan.FromSeconds(2);
+
     /// <summary>How long a provider may take to learn from a turn, in the background.</summary>
     private static readonly TimeSpan _syncTimeout = TimeSpan.FromMinutes(2);
 
@@ -80,6 +91,9 @@ public sealed partial class MemoryManager
 
     /// <summary>How long <see cref="RecallAsync"/> waits. Tests set a shorter time.</summary>
     public TimeSpan RecallBudget { get; init; } = DefaultRecallBudget;
+
+    /// <summary>How long <see cref="SearchOutsideAsync"/> waits. Tests set a shorter time.</summary>
+    public TimeSpan SearchBudget { get; init; } = DefaultSearchBudget;
 
     public IMemoryProvider BuiltIn => _builtIn;
 
@@ -222,6 +236,56 @@ public sealed partial class MemoryManager
         }
 
         return Format(answers);
+    }
+
+    /// <summary>
+    /// What the outside provider finds for a question the agent asked, best first, within
+    /// <see cref="SearchBudget"/>. Empty when there is no outside provider, it is not ready, it fails or it
+    /// is late; it throws only when <paramref name="cancellationToken"/> is cancelled.
+    /// </summary>
+    /// <remarks>
+    /// Items that are not trusted are returned too, marked: the agent asked. They go to a tool result,
+    /// never into the recalled block. The built-in provider is not asked here: the tools search the
+    /// app's own index themselves (<see cref="MergedSearch"/>).
+    /// </remarks>
+    public async Task<IReadOnlyList<RecalledItem>> SearchOutsideAsync(MemorySearchRequest request, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        var providers = Usable();
+        if (providers.Count < 2 || string.IsNullOrWhiteSpace(request.Query) || request.Limit <= 0)
+        {
+            return [];
+        }
+
+        var outside = providers[1];
+        var name = NameOf(outside);
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var stopToken = stop.Token;
+        // On another thread: a provider that blocks instead of awaiting must not hold the tool either.
+        var call = Task.Run(() => outside.SearchAsync(request, stopToken), CancellationToken.None);
+        try
+        {
+            return await call.WaitAsync(SearchBudget, cancellationToken).ConfigureAwait(false) ?? [];
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            Forget(call);
+            throw;
+        }
+        catch (TimeoutException)
+        {
+            await stop.CancelAsync().ConfigureAwait(false);
+            Forget(call);
+            LogSearchSlow(_logger, name, (long)SearchBudget.TotalMilliseconds);
+            return [];
+        }
+#pragma warning disable CA1031 // A search the agent asked for goes on with the built-in results, whatever went wrong.
+        catch (Exception ex)
+#pragma warning restore CA1031
+        {
+            LogProviderFailed(_logger, name, "search", ex.GetType().Name);
+            return [];
+        }
     }
 
     /// <summary>
@@ -407,4 +471,7 @@ public sealed partial class MemoryManager
 
     [LoggerMessage(Level = LogLevel.Information, Message = "Memory provider {Provider} did not answer a recall within {BudgetMs} ms. The turn went on without it.")]
     private static partial void LogProviderSlow(ILogger logger, string provider, long budgetMs);
+
+    [LoggerMessage(Level = LogLevel.Information, Message = "Memory provider {Provider} did not answer a search within {BudgetMs} ms. The search went on without it.")]
+    private static partial void LogSearchSlow(ILogger logger, string provider, long budgetMs);
 }

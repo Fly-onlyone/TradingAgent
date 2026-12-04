@@ -255,6 +255,16 @@ public sealed partial class EmbeddingIndexer(
         _stop?.Dispose();
     }
 
+    /// <summary>
+    /// Raised by every <see cref="Request"/>, on the caller's thread: what else mirrors the same items
+    /// (<see cref="Memory.ProviderFeeder"/>) hears of a change at the same moment. A handler must return at once.
+    /// </summary>
+    /// <remarks>
+    /// An event rather than a second call at every place that saves something: those places, pages
+    /// included, already ask this indexer, and a new place cannot forget one of the two.
+    /// </remarks>
+    public event EventHandler? Requested;
+
     /// <summary>Asks for a pass soon. Cheap; safe to call after every save.</summary>
     public void Request()
     {
@@ -266,6 +276,8 @@ public sealed partial class EmbeddingIndexer(
         {
             // A pass is asked for already.
         }
+
+        Requested?.Invoke(this, EventArgs.Empty);
     }
 
     /// <summary>

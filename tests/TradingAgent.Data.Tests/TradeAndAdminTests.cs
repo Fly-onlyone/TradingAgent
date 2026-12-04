@@ -233,6 +233,21 @@ public sealed class AdminStoreTests : IDisposable
     }
 
     [Fact]
+    public void Deleting_a_kind_leaves_the_provider_ledger_so_the_feeder_can_remove_it_from_the_provider()
+    {
+        var memory = new MemoryRepository(_database, _time).Add("general", "One.", MemoryOrigin.User);
+        var ledger = new SqliteMemoryProviderLedger(_database, _time);
+        ledger.Record("mem0", KnowledgeKinds.Memory, memory.Id, ["kit-1"]);
+
+        Assert.Equal(1, _admin.Delete("memories"));
+
+        // The memory is gone and its row is still there: the next feeding pass compares the two and
+        // removes the memory from the provider by the ids in the row.
+        Assert.Equal(["kit-1"], ledger.Find("mem0", KnowledgeKinds.Memory, memory.Id));
+        Assert.Contains(_admin.Tables(), table => table.Name == "memory_provider_items" && table.Rows == 1);
+    }
+
+    [Fact]
     public void Deleting_the_chats_leaves_nothing_of_them_in_the_search_index()
     {
         var sessions = new AgentSessionRepository(_database, _time);

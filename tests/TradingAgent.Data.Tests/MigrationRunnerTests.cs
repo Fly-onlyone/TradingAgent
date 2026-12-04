@@ -1,4 +1,5 @@
 using TradingAgent.Data.Agent;
+using TradingAgent.Data.Knowledge;
 using Xunit;
 
 namespace TradingAgent.Data.Tests;
@@ -179,6 +180,38 @@ public sealed class MigrationRunnerTests
             """);
         Assert.Equal("s00000000000000000000001", Assert.Single(chats.Unread()).SessionId);
         Assert.Equal("m00000000000000000000003", Assert.Single(chats.After("s00000000000000000000001", 11, 40)).MessageId);
+    }
+
+    [Fact]
+    public void A_database_of_version_five_keeps_its_rows_and_gets_an_empty_provider_ledger()
+    {
+        using var temp = new TempDatabase(initialize: false);
+        using (var connection = temp.Database.Open())
+        {
+            Assert.Equal(5, MigrationRunner.Apply(connection, [.. MigrationRunner.LoadEmbedded().Take(5)]));
+        }
+
+        temp.Execute(
+            """
+            INSERT INTO agent_memories (id, category, content, origin, pinned, created_at, updated_at, seen_at) VALUES
+                ('a00000000000000000000001', 'preference', 'The user never uses more than 2x leverage.', 'user', 1, 5, 6, 7);
+            INSERT INTO strategy_knowledge (id, name, description, entry_rules, exit_rules, risk_params, origin, created_at, updated_at) VALUES
+                ('k00000000000000000000001', 'Breakout', 'Buy it.', '{}', '{}', '{}', 'import', 1, 1);
+            """);
+
+        temp.Database.Initialize();
+
+        Assert.Equal(MigrationRunner.LoadEmbedded().Count, temp.Database.SchemaVersion);
+        Assert.Equal(
+            "preference|The user never uses more than 2x leverage.|user|1|5|6|7",
+            temp.Scalar<string>("SELECT category || '|' || content || '|' || origin || '|' || pinned || '|' || created_at || '|' || updated_at || '|' || seen_at FROM agent_memories;"));
+        Assert.Equal("import", temp.Scalar<string>("SELECT origin FROM strategy_knowledge;"));
+        // Nothing was fed to a provider before: the first pass sends everything.
+        Assert.Equal(0, temp.Scalar<long>("SELECT count(*) FROM memory_provider_items;"));
+
+        var ledger = new SqliteMemoryProviderLedger(temp.Database, TimeProvider.System);
+        ledger.Record("mem0", "agent_memory", "a00000000000000000000001", ["kit-1"]);
+        Assert.Equal(["kit-1"], ledger.Find("mem0", "agent_memory", "a00000000000000000000001"));
     }
 
     [Fact]

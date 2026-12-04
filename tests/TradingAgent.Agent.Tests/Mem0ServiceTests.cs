@@ -6,6 +6,7 @@ using TradingAgent.Core;
 using TradingAgent.Core.Agent;
 using TradingAgent.Core.Memory;
 using TradingAgent.Core.Settings;
+using TradingAgent.Data.Knowledge;
 using Xunit;
 
 namespace TradingAgent.Agent.Tests;
@@ -19,12 +20,14 @@ public sealed class Mem0ServiceTests : IAsyncDisposable
 
     private readonly FakeMemoryKitLauncher _launcher = new();
     private readonly FakeSettings _settings = new();
-    private readonly InMemoryProviderLedger _ledger = new();
+    private readonly TempDatabase _database = new();
+    private readonly SqliteMemoryProviderLedger _ledger;
     private readonly RecordingLogger<Mem0Service> _log = new();
     private readonly Mem0Service _service;
 
     public Mem0ServiceTests()
     {
+        _ledger = new SqliteMemoryProviderLedger(_database.Database, TimeProvider.System);
         _settings.SetQuietly(SettingKeys.MemoryProvider, "mem0");
         _settings.SetQuietly(SettingKeys.EmbeddingProvider, "ollama");
         _service = new Mem0Service(_launcher, _settings, _ledger, new AppInfo("1.2.3", IsDevelopmentBuild: true), TimeProvider.System, _log)
@@ -41,6 +44,7 @@ public sealed class Mem0ServiceTests : IAsyncDisposable
     {
         using var deadline = new CancellationTokenSource(_patience);
         await _service.StopAsync(deadline.Token);
+        _database.Dispose();
     }
 
     [Fact]
@@ -170,7 +174,7 @@ public sealed class Mem0ServiceTests : IAsyncDisposable
     [Fact]
     public async Task A_store_built_with_another_model_is_wiped_first_and_everything_must_be_fed_again()
     {
-        _ledger.Record(KnowledgeKinds.Memory, "m1", ["old-1"]);
+        _ledger.Record(Mem0Service.ProviderName, KnowledgeKinds.Memory, "m1", ["old-1"]);
         var kit = new FakeMemoryKit().Tool(
             "status",
             _ => FakeMemoryKit.Ok("""{"ready":true,"store":{"model":"old","dimension":384,"matches":false},"count":40}"""));
@@ -184,7 +188,7 @@ public sealed class Mem0ServiceTests : IAsyncDisposable
         Assert.Equal("{}", kit.CallsOf("wipe")[0].GetRawText());
         Assert.True(_service.NeedsFeeding);
         Assert.Equal(1, raised);
-        Assert.Empty(_ledger.Find(KnowledgeKinds.Memory, "m1"));
+        Assert.Empty(_ledger.Find(Mem0Service.ProviderName, KnowledgeKinds.Memory, "m1"));
 
         _service.FeedingDone();
         Assert.False(_service.NeedsFeeding);
@@ -359,20 +363,24 @@ public sealed class Mem0ServiceTests : IAsyncDisposable
     }
 
     [Fact]
-    public async Task A_memory_is_stored_once_under_its_id_and_removed_by_the_ids_the_kit_gave_it()
+    public async Task An_item_is_stored_once_under_its_id_and_removed_by_the_ids_the_kit_gave_it()
     {
+        const string Name = Mem0Service.ProviderName;
         var kit = new FakeMemoryKit();
         var next = 0;
         kit.Tool("add_item", _ => FakeMemoryKit.Ok($$"""{"ids":["kit-{{Interlocked.Increment(ref next)}}"]}"""));
         _launcher.Returns(kit);
         await StartReady();
 
-        await _service.MemoryWrittenAsync(new MemoryNote("m1", "preference", "The user never uses more than 2x leverage.", MemoryOrigin.User), Ct);
-        await _service.MemoryWrittenAsync(new MemoryNote("m1", "preference", "The user never uses more than 3x leverage.", MemoryOrigin.User), Ct);
+        await _service.FeedAsync(new KnowledgeItem(KnowledgeKinds.Memory, "m1", "The user never uses more than 2x leverage.", Trusted: true) { Origin = "user" }, Ct);
+        await _service.FeedAsync(new KnowledgeItem(KnowledgeKinds.Memory, "m1", "The user never uses more than 3x leverage.", Trusted: true) { Origin = "user" }, Ct);
         await _service.FeedAsync(new KnowledgeItem(KnowledgeKinds.News, "n1", "BTC rallies.", Trusted: false), Ct);
-        await _service.MemoryWrittenAsync(new MemoryNote("m2", "general", "Saved by a task.", MemoryOrigin.Task), Ct);
-        await _service.MemoryDeletedAsync("m1", Ct);
-        await _service.MemoryDeletedAsync("never-fed", Ct);
+        await _service.FeedAsync(new KnowledgeItem(KnowledgeKinds.Memory, "m2", "Saved by a task.", Trusted: false) { Origin = "task" }, Ct);
+        await _service.RemoveAsync(KnowledgeKinds.Memory, "m1", Ct);
+        await _service.RemoveAsync(KnowledgeKinds.Strategy, "never-fed", Ct);
+        // One path for memories: the feeder. These hooks send nothing.
+        await _service.MemoryWrittenAsync(new MemoryNote("m3", "general", "Typed by the user.", MemoryOrigin.User), Ct);
+        await _service.MemoryDeletedAsync("m2", Ct);
 
         Assert.Equal(["status", "add_item", "delete", "add_item", "add_item", "add_item", "delete"], kit.Tools);
         var adds = kit.CallsOf("add_item");
@@ -382,27 +390,50 @@ public sealed class Mem0ServiceTests : IAsyncDisposable
         Assert.Equal("""{"kind":"news","item_id":"n1","origin":"app","trusted":false,"text":"BTC rallies."}""", adds[2].GetRawText());
         Assert.Equal("""{"kind":"memory","item_id":"m2","origin":"task","trusted":false,"text":"Saved by a task."}""", adds[3].GetRawText());
         Assert.Equal(["""{"ids":["kit-1"]}""", """{"ids":["kit-2"]}"""], kit.CallsOf("delete").Select(call => call.GetRawText()));
-        Assert.Empty(_ledger.Find(KnowledgeKinds.Memory, "m1"));
-        Assert.Equal(["kit-3"], _ledger.Find(KnowledgeKinds.News, "n1"));
+        Assert.Empty(_ledger.Find(Name, KnowledgeKinds.Memory, "m1"));
+        Assert.Equal(["kit-3"], _ledger.Find(Name, KnowledgeKinds.News, "n1"));
+        Assert.Equal(["kit-4"], _ledger.Find(Name, KnowledgeKinds.Memory, "m2"));
+        // Noted, not yet confirmed: the feeder confirms which text the ids stand for.
+        Assert.Equal(string.Empty, Assert.Single(_ledger.List(Name, KnowledgeKinds.News)).Hash);
     }
 
     [Fact]
-    public async Task A_wipe_asked_for_while_the_kit_is_not_running_is_done_before_it_is_ready()
+    public async Task A_removal_the_kit_cannot_take_stays_in_the_ledger_until_it_can()
     {
-        _ledger.Record(KnowledgeKinds.News, "n1", ["kit-7"]);
-        await _service.WipeAsync(KnowledgeKinds.News, Ct);
+        const string Name = Mem0Service.ProviderName;
+        _ledger.Record(Name, KnowledgeKinds.News, "n1", ["kit-7"]);
+        _settings.SetQuietly(SettingKeys.MemoryProvider, "none");
+        await _service.StartAsync(Ct);
+        await WaitFor(() => _service.Status == ProviderStatus.Stopped);
+
+        var down = await Assert.ThrowsAsync<MemoryKitException>(() => _service.RemoveAsync(KnowledgeKinds.News, "n1", Ct));
+        await Assert.ThrowsAsync<MemoryKitException>(() => _service.WipeAsync(KnowledgeKinds.News, Ct));
+        await Assert.ThrowsAsync<MemoryKitException>(() => _service.FeedAsync(new KnowledgeItem(KnowledgeKinds.News, "n2", "ETH falls.", Trusted: false), Ct));
+        // An item the kit never got needs no kit to be removed.
         await _service.RemoveAsync(KnowledgeKinds.Strategy, "never-fed", Ct);
+
+        Assert.Equal(MemoryKitException.NotReady, down.Code);
+        Assert.Equal(["kit-7"], _ledger.Find(Name, KnowledgeKinds.News, "n1"));
+
         var kit = new FakeMemoryKit();
         _launcher.Returns(kit);
+        _settings.SetValue(SettingKeys.MemoryProvider, "mem0");
+        await WaitFor(() => _service.Status == ProviderStatus.Ready);
+        await _service.RemoveAsync(KnowledgeKinds.News, "n1", Ct);
 
-        await StartReady();
+        Assert.Equal("""{"ids":["kit-7"]}""", Assert.Single(kit.CallsOf("delete")).GetRawText());
+        Assert.Empty(_ledger.Find(Name, KnowledgeKinds.News, "n1"));
 
-        Assert.Equal(["status", "wipe"], kit.Tools);
-        Assert.Equal("""{"kind":"news"}""", kit.CallsOf("wipe")[0].GetRawText());
-        Assert.Empty(_ledger.Find(KnowledgeKinds.News, "n1"));
+        // A kit that fails keeps the row too.
+        _ledger.Record(Name, KnowledgeKinds.News, "n3", ["kit-9"]);
+        kit.Tool("delete", _ => FakeMemoryKit.Error(MemoryKitException.Store));
+        await Assert.ThrowsAsync<MemoryKitException>(() => _service.RemoveAsync(KnowledgeKinds.News, "n3", Ct));
+        Assert.Equal(["kit-9"], _ledger.Find(Name, KnowledgeKinds.News, "n3"));
 
+        await _service.WipeAsync(KnowledgeKinds.News, Ct);
         await _service.WipeAsync(null, Ct);
-        Assert.Equal("{}", kit.CallsOf("wipe")[1].GetRawText());
+        Assert.Equal(["""{"kind":"news"}""", "{}"], kit.CallsOf("wipe").Select(call => call.GetRawText()));
+        Assert.Empty(_ledger.List(Name, KnowledgeKinds.News));
     }
 
     [Fact]

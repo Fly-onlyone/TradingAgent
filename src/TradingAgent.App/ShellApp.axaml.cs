@@ -331,7 +331,7 @@ public sealed partial class ShellApp : Application
         // built-in provider comes first; the memory kit stands beside it while the user has it switched
         // on, and runs as a background service of its own.
         services.AddSingleton<BuiltInMemoryProvider>();
-        services.AddSingleton<IMemoryProviderLedger, InMemoryProviderLedger>();
+        services.AddSingleton<IMemoryProviderLedger, SqliteMemoryProviderLedger>();
         services.AddSingleton<IMemoryKitLauncher>(provider => new MemoryKitLauncher(
             AppContext.BaseDirectory,
             info.IsDevelopmentBuild,
@@ -350,6 +350,17 @@ public sealed partial class ShellApp : Application
             provider.GetRequiredService<BuiltInMemoryProvider>(),
             provider.GetRequiredService<ILogger<MemoryManager>>(),
             provider.GetRequiredService<Mem0Service>()));
+        // Mirrors the app's items into the memory kit and keeps the mirror true; idle while the kit is off.
+        services.AddSingleton(provider => new ProviderFeeder(
+            provider.GetRequiredService<Mem0Service>(),
+            provider.GetRequiredService<Mem0Service>(),
+            provider.GetRequiredService<IMemoryProviderLedger>(),
+            provider.GetRequiredService<KnowledgeIndex>(),
+            provider.GetRequiredService<EmbeddingIndexer>(),
+            provider.GetRequiredService<TimeProvider>(),
+            provider.GetRequiredService<ILogger<ProviderFeeder>>()));
+        // The search behind search_knowledge and search_memory: the app's own, with the kit's merged in.
+        services.AddSingleton<MergedSearch>();
         services.AddSingleton(provider => new BraveSearchClient(
             new HttpClient { Timeout = _webTimeout },
             () => provider.GetRequiredService<ISecretStore>().Reveal(SecretNames.BraveSearchApiKey)));
@@ -416,6 +427,8 @@ public sealed partial class ShellApp : Application
         services.AddSingleton<IBackgroundService>(provider => provider.GetRequiredService<EmbeddingIndexer>());
         // Before the auto-saver, which asks it whether it extracts from chats.
         services.AddSingleton<IBackgroundService>(provider => provider.GetRequiredService<Mem0Service>());
+        // After the kit, whose readiness wakes it.
+        services.AddSingleton<IBackgroundService>(provider => provider.GetRequiredService<ProviderFeeder>());
         services.AddSingleton<IBackgroundService>(provider => provider.GetRequiredService<NewsCrawler>());
         services.AddSingleton<AgentTaskScheduler>();
         services.AddSingleton<IBackgroundService>(provider => provider.GetRequiredService<AgentTaskScheduler>());

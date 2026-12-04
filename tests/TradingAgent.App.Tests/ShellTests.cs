@@ -20,6 +20,7 @@ using TradingAgent.Core.Hosting;
 using TradingAgent.Core.Memory;
 using TradingAgent.Core.Secrets;
 using TradingAgent.Core.Settings;
+using TradingAgent.Data.Knowledge;
 using Xunit;
 
 namespace TradingAgent.App.Tests;
@@ -96,7 +97,13 @@ public sealed class ShellTests : IDisposable
         Assert.IsType<BuiltInMemoryProvider>(manager.BuiltIn);
         Assert.Contains(kit, services.GetServices<IBackgroundService>());
         Assert.Same(kit, services.GetRequiredService<IChatFactExtraction>());
-        Assert.IsType<InMemoryProviderLedger>(services.GetRequiredService<IMemoryProviderLedger>());
+        Assert.IsType<SqliteMemoryProviderLedger>(services.GetRequiredService<IMemoryProviderLedger>());
+        // The feeder runs after the kit, and the tools search through the merge.
+        var background = services.GetServices<IBackgroundService>().ToList();
+        var feeder = services.GetRequiredService<ProviderFeeder>();
+        Assert.True(background.IndexOf(feeder) > background.IndexOf(kit));
+        Assert.Equal(FeedProgress.None, feeder.Progress);
+        Assert.NotNull(services.GetRequiredService<MergedSearch>());
         // Off until the user switches it on, and resolving the graph starts nothing.
         Assert.Equal(ProviderStatus.Stopped, kit.Status);
         Assert.False(kit.ExtractsFromChats);

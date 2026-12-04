@@ -50,6 +50,7 @@ internal sealed class KnowledgeHarness : IDisposable
         Notifications = new NotificationService(Database, Settings, new SilentToasts(), Clock, NullLogger<NotificationService>.Instance);
         Provider = new BuiltInMemoryProvider(Memories, Search, Index);
         Manager = new MemoryManager(Provider, MemoryLog);
+        Lookup = new MergedSearch(Search, Index, Manager);
         Runner = new AgentRunner(Sessions, Messages, Events, new Resolver(this), NullLogger<AgentRunner>.Instance, Manager);
     }
 
@@ -91,6 +92,9 @@ internal sealed class KnowledgeHarness : IDisposable
     public RecordingLogger<MemoryManager> MemoryLog { get; } = new();
 
     public MemoryManager Manager { get; }
+
+    /// <summary>The search the tools use: the built-in one, with no outside provider beside it.</summary>
+    public MergedSearch Lookup { get; }
 
     public NotificationService Notifications { get; }
 
@@ -340,7 +344,7 @@ public sealed class KnowledgeToolsTests : IDisposable
     {
         var context = _harness.NewContext();
         var save = new SaveMemoryTool(_harness.Memories, _harness.Sessions, _harness.Indexer);
-        var search = new SearchMemoryTool(_harness.Memories, _harness.Search);
+        var search = new SearchMemoryTool(_harness.Memories, _harness.Lookup);
 
         var saved = await save.InvokeAsync(KnowledgeHarness.Json("""{"content":"The user trades spot only.","category":"preference","tags":"spot, rules"}"""), context, TestContext.Current.CancellationToken);
         var missing = await save.InvokeAsync(KnowledgeHarness.Json("""{"category":"preference"}"""), context, TestContext.Current.CancellationToken);
@@ -359,7 +363,7 @@ public sealed class KnowledgeToolsTests : IDisposable
         Assert.Contains("\"origin\":\"agent_chat\"", found.Content, StringComparison.Ordinal);
         Assert.Contains("\"origin\":\"agent_chat\"", listed.Content, StringComparison.Ordinal);
 
-        var delete = new DeleteMemoryTool(_harness.Memories, _harness.Sessions);
+        var delete = new DeleteMemoryTool(_harness.Memories, _harness.Sessions, _harness.Indexer);
         Assert.Equal(ToolCallStatus.Succeeded, (await delete.InvokeAsync(KnowledgeHarness.Json($$"""{"id":"{{memory.Id}}"}"""), context, TestContext.Current.CancellationToken)).Status);
         Assert.Equal(ToolCallStatus.Failed, (await delete.InvokeAsync(KnowledgeHarness.Json($$"""{"id":"{{memory.Id}}"}"""), context, TestContext.Current.CancellationToken)).Status);
     }
@@ -441,7 +445,7 @@ public sealed class KnowledgeToolsTests : IDisposable
     public async Task A_run_that_reads_strangers_text_cannot_delete_a_memory(SessionPurpose purpose)
     {
         var memory = _harness.Memories.Add("general", "The user trades spot only.", MemoryOrigin.User);
-        var delete = new DeleteMemoryTool(_harness.Memories, _harness.Sessions);
+        var delete = new DeleteMemoryTool(_harness.Memories, _harness.Sessions, _harness.Indexer);
         var context = new ToolContext(_harness.Sessions.Create(purpose: purpose).Id, "message", "toolu_1");
 
         var refused = await delete.InvokeAsync(KnowledgeHarness.Json($$"""{"id":"{{memory.Id}}"}"""), context, TestContext.Current.CancellationToken);
@@ -457,7 +461,7 @@ public sealed class KnowledgeToolsTests : IDisposable
         var pinned = _harness.Memories.Add("general", "The user trades spot only.", MemoryOrigin.User);
         var loose = _harness.Memories.Add("general", "The user likes BTC.", MemoryOrigin.AgentChat);
         Assert.True(_harness.Memories.SetPinned(pinned.Id, true));
-        var delete = new DeleteMemoryTool(_harness.Memories, _harness.Sessions);
+        var delete = new DeleteMemoryTool(_harness.Memories, _harness.Sessions, _harness.Indexer);
         var context = _harness.NewContext();
 
         var refused = await delete.InvokeAsync(KnowledgeHarness.Json($$"""{"id":"{{pinned.Id}}"}"""), context, TestContext.Current.CancellationToken);
@@ -474,7 +478,7 @@ public sealed class KnowledgeToolsTests : IDisposable
     public async Task A_memory_is_not_deleted_for_a_session_that_is_gone()
     {
         var memory = _harness.Memories.Add("general", "The user trades spot only.", MemoryOrigin.User);
-        var delete = new DeleteMemoryTool(_harness.Memories, _harness.Sessions);
+        var delete = new DeleteMemoryTool(_harness.Memories, _harness.Sessions, _harness.Indexer);
         var context = new ToolContext("000000000000000000000000", "message", "toolu_1");
 
         var refused = await delete.InvokeAsync(KnowledgeHarness.Json($$"""{"id":"{{memory.Id}}"}"""), context, TestContext.Current.CancellationToken);
@@ -505,7 +509,7 @@ public sealed class KnowledgeToolsTests : IDisposable
         await save.InvokeAsync(KnowledgeHarness.Json("""{"name":"Pullback entry","description":"Buy the pullback to the range high."}"""), chat, TestContext.Current.CancellationToken);
         _harness.Memories.Add("general", "The user asked about the range high.", MemoryOrigin.User);
 
-        var found = await new SearchKnowledgeTool(_harness.Search).InvokeAsync(KnowledgeHarness.Json("""{"query":"range high"}"""), chat, TestContext.Current.CancellationToken);
+        var found = await new SearchKnowledgeTool(_harness.Lookup).InvokeAsync(KnowledgeHarness.Json("""{"query":"range high"}"""), chat, TestContext.Current.CancellationToken);
 
         using var document = JsonDocument.Parse(found.Content);
         var results = document.RootElement.GetProperty("results").EnumerateArray().ToList();
@@ -523,7 +527,7 @@ public sealed class KnowledgeToolsTests : IDisposable
     public async Task Search_memory_says_who_wrote_each_memory()
     {
         _harness.Memories.Add("general", "The user trades spot only.", MemoryOrigin.User);
-        var search = new SearchMemoryTool(_harness.Memories, _harness.Search);
+        var search = new SearchMemoryTool(_harness.Memories, _harness.Lookup);
         var context = _harness.NewContext();
 
         var found = await search.InvokeAsync(KnowledgeHarness.Json("""{"query":"spot"}"""), context, TestContext.Current.CancellationToken);
@@ -570,7 +574,7 @@ public sealed class KnowledgeToolsTests : IDisposable
         Assert.Equal("https://example.com/s", strategy.SourceUrl);
 
         _harness.Memories.Add("general", "The user asked about breakout trades.", MemoryOrigin.AgentChat);
-        var search = new SearchKnowledgeTool(_harness.Search);
+        var search = new SearchKnowledgeTool(_harness.Lookup);
         var everywhere = await search.InvokeAsync(KnowledgeHarness.Json("""{"query":"breakout"}"""), context, TestContext.Current.CancellationToken);
         var strategiesOnly = await search.InvokeAsync(KnowledgeHarness.Json("""{"query":"breakout","kinds":["strategy"]}"""), context, TestContext.Current.CancellationToken);
         var nowhere = await search.InvokeAsync(KnowledgeHarness.Json("""{"query":"breakout","kinds":["orders"]}"""), context, TestContext.Current.CancellationToken);

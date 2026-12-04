@@ -1,5 +1,4 @@
 using System.Buffers;
-using System.Collections.Concurrent;
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
@@ -38,7 +37,7 @@ namespace TradingAgent.Agent.Memory.Mem0;
 /// with a sentence fit to show.
 /// </para>
 /// </remarks>
-public sealed partial class Mem0Service : IBackgroundService, IMemoryProvider, IChatFactExtraction
+public sealed partial class Mem0Service : IBackgroundService, IMemoryProvider, IChatFactExtraction, IProviderFeeding
 {
     public const string ProviderName = "mem0";
 
@@ -97,9 +96,6 @@ public sealed partial class Mem0Service : IBackgroundService, IMemoryProvider, I
     private readonly ILogger<Mem0Service> _logger;
     private readonly Lock _sync = new();
 
-    /// <summary>Removals asked for while the kit was not running. Done at the next start, before it is ready.</summary>
-    private readonly ConcurrentQueue<(string Tool, string Arguments)> _pendingRemovals = new();
-
     private CancellationTokenSource? _stopping;
     private Task _supervisor = Task.CompletedTask;
     private TaskCompletionSource _restart = NewSignal();
@@ -110,7 +106,7 @@ public sealed partial class Mem0Service : IBackgroundService, IMemoryProvider, I
 
     /// <param name="launcher">Starts the kit.</param>
     /// <param name="settings">Tells whether the kit is wanted and how it is started, and when that changes.</param>
-    /// <param name="ledger">The kit's ids of what the app fed it.</param>
+    /// <param name="ledger">The kit's ids of what the app fed it, under <see cref="ProviderName"/>.</param>
     /// <param name="info">The app's version, told to the kit.</param>
     /// <param name="time">Clock for the waits between restarts.</param>
     /// <param name="logger">Receives states, counts and failure kinds. Never text.</param>
@@ -393,20 +389,18 @@ public sealed partial class Mem0Service : IBackgroundService, IMemoryProvider, I
     /// <summary>Does nothing: the kit keeps nothing per session that must be let go.</summary>
     public Task EndSessionAsync(string sessionId, CancellationToken cancellationToken) => Task.CompletedTask;
 
-    /// <summary>Stores a copy of a memory under its id, in place of the copy stored before.</summary>
+    /// <summary>Does nothing: <see cref="ProviderFeeder"/> mirrors the memories from the app's store.</summary>
     /// <remarks>
-    /// Its trust follows its origin (<see cref="MemoryTrust"/>). While the kit is not running nothing is
-    /// stored: the feeder gives the kit what it missed.
+    /// One path for every change: the feeder compares the app's tables with the ledger and is woken
+    /// wherever the app saves something. A second path here would race it for the same ledger row.
     /// </remarks>
-    public Task MemoryWrittenAsync(MemoryNote memory, CancellationToken cancellationToken)
-    {
-        ArgumentNullException.ThrowIfNull(memory);
-        return ReplaceAsync(KnowledgeKinds.Memory, memory.Id, memory.Text, MemoryWire.Name(memory.Origin), MemoryTrust.IsTrusted(memory.Origin), cancellationToken);
-    }
+    public Task MemoryWrittenAsync(MemoryNote memory, CancellationToken cancellationToken) => Task.CompletedTask;
 
-    /// <summary>Removes the copy of a memory. While the kit is not running, the removal waits for its next start.</summary>
-    public Task MemoryDeletedAsync(string memoryId, CancellationToken cancellationToken) =>
-        RemoveAsync(KnowledgeKinds.Memory, memoryId, cancellationToken);
+    /// <summary>
+    /// Does nothing: <see cref="ProviderFeeder"/> finds the deleted memory by its ledger row and removes it,
+    /// also when the kit was down when it was deleted.
+    /// </summary>
+    public Task MemoryDeletedAsync(string memoryId, CancellationToken cancellationToken) => Task.CompletedTask;
 
     /// <summary>The facts the kit extracted from chats, newest first, trusted or not.</summary>
     /// <exception cref="MemoryKitException">The kit is not ready, or failed.</exception>
@@ -479,36 +473,79 @@ public sealed partial class Mem0Service : IBackgroundService, IMemoryProvider, I
         return result.TryGetProperty("deleted", out var deleted) && deleted.TryGetInt32(out var count) && count > 0;
     }
 
-    /// <summary>Stores one thing the app knows, in place of what was stored for it before.</summary>
-    /// <remarks>An item that is not trusted stays so in the kit for good, and recall never returns it.</remarks>
-    public Task FeedAsync(KnowledgeItem item, CancellationToken cancellationToken)
+    /// <summary>
+    /// Stores one thing the app knows word for word, in place of what was stored for it before, and notes
+    /// the kit's ids for it in the ledger.
+    /// </summary>
+    /// <exception cref="MemoryKitException">The kit is not ready, or failed. Nothing new was noted.</exception>
+    /// <remarks>
+    /// <para>
+    /// An item that is not trusted stays so in the kit for good, and recall never returns it. The origin
+    /// sent is the item's own (<see cref="KnowledgeItem.Origin"/>), or <c>app</c> for a kind that keeps none.
+    /// </para>
+    /// <para>
+    /// The old copy goes first: the app's store is the truth, and a second, stale copy that could still be
+    /// recalled is worse than none for a moment.
+    /// </para>
+    /// </remarks>
+    public async Task FeedAsync(KnowledgeItem item, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(item);
-        return item.Kind == KnowledgeKinds.Fact
-            ? Task.CompletedTask
-            : ReplaceAsync(item.Kind, item.Id, item.Text, "app", item.Trusted, cancellationToken);
-    }
-
-    /// <summary>
-    /// Removes what was stored for one item. While the kit is not running, or when the call fails, the
-    /// removal waits for its next start: the kit is not ready again before it is done.
-    /// </summary>
-    public async Task RemoveAsync(string kind, string itemId, CancellationToken cancellationToken)
-    {
-        var ids = _ledger.Find(kind, itemId);
-        if (ids.Count == 0)
+        if (item.Kind == KnowledgeKinds.Fact || MemoryKitKinds.ToKit(item.Kind) is not { } kitKind || string.IsNullOrWhiteSpace(item.Text))
         {
             return;
         }
 
-        _ledger.Forget(kind, itemId);
-        await RemoveOrQueueAsync("delete", Json(writer => WriteIds(writer, ids)), cancellationToken).ConfigureAwait(false);
+        var client = ReadyClient();
+        await RemoveAsync(item.Kind, item.Id, cancellationToken).ConfigureAwait(false);
+        var result = await CallAsync(
+            client,
+            "add_item",
+            writer =>
+            {
+                writer.WriteStartObject();
+                writer.WriteString("kind", kitKind);
+                writer.WriteString("item_id", item.Id);
+                writer.WriteString("origin", item.Origin ?? "app");
+                writer.WriteBoolean("trusted", item.Trusted);
+                writer.WriteString("text", Cut(item.Text));
+                writer.WriteEndObject();
+            },
+            CallTimeout,
+            cancellationToken).ConfigureAwait(false);
+
+        var ids = new List<string>();
+        if (result.TryGetProperty("ids", out var given) && given.ValueKind == JsonValueKind.Array)
+        {
+            ids.AddRange(given.EnumerateArray().Where(id => id.ValueKind == JsonValueKind.String).Select(id => id.GetString()!).Where(id => id.Length > 0));
+        }
+
+        _ledger.Record(ProviderName, item.Kind, item.Id, ids);
     }
 
     /// <summary>
-    /// Removes everything of one kind, or everything. While the kit is not running, or when the call
-    /// fails, the removal waits for its next start.
+    /// Removes what was stored for one item, by the ids the ledger noted, and then forgets them. An item
+    /// the kit never got is not an error.
     /// </summary>
+    /// <exception cref="MemoryKitException">The kit is not ready, or failed. The ledger keeps the ids, so the feeder tries again.</exception>
+    public async Task RemoveAsync(string kind, string itemId, CancellationToken cancellationToken)
+    {
+        var ids = _ledger.Find(ProviderName, kind, itemId);
+        if (ids.Count > 0)
+        {
+            var client = ReadyClient();
+            await CallAsync(client, "delete", writer => WriteIds(writer, ids), CallTimeout, cancellationToken).ConfigureAwait(false);
+        }
+
+        // Only after the kit took it: a removal that failed must still be found in the ledger.
+        _ledger.Forget(ProviderName, kind, itemId);
+    }
+
+    /// <summary>
+    /// Removes everything of one kind, or everything, and forgets the ledger's rows of it. What the app
+    /// still holds of that kind is fed again by the feeder: the app's store is the truth.
+    /// </summary>
+    /// <exception cref="MemoryKitException">The kit is not ready, or failed; the message says why, for the user.</exception>
     public async Task WipeAsync(string? kind, CancellationToken cancellationToken)
     {
         string? kitKind = null;
@@ -517,10 +554,11 @@ public sealed partial class Mem0Service : IBackgroundService, IMemoryProvider, I
             return;
         }
 
-        _ledger.ForgetAll(kind);
-        await RemoveOrQueueAsync(
+        var client = ReadyClient();
+        await CallAsync(
+            client,
             "wipe",
-            Json(writer =>
+            writer =>
             {
                 writer.WriteStartObject();
                 if (kitKind is not null)
@@ -529,8 +567,10 @@ public sealed partial class Mem0Service : IBackgroundService, IMemoryProvider, I
                 }
 
                 writer.WriteEndObject();
-            }),
+            },
+            CallTimeout,
             cancellationToken).ConfigureAwait(false);
+        _ledger.ForgetAll(ProviderName, kind);
     }
 
     /// <summary>The text of a member; null when it is missing, not text, or blank.</summary>
@@ -697,68 +737,6 @@ public sealed partial class Mem0Service : IBackgroundService, IMemoryProvider, I
         }
     }
 
-    /// <summary>Stores a text under an item, after removing what was stored for it before.</summary>
-    /// <remarks>
-    /// The old copy goes first: the app's store is the truth, and a second, stale copy that could still be
-    /// recalled is worse than none for a moment.
-    /// </remarks>
-    private async Task ReplaceAsync(string kind, string itemId, string text, string origin, bool trusted, CancellationToken cancellationToken)
-    {
-        if (MemoryKitKinds.ToKit(kind) is not { } kitKind || string.IsNullOrWhiteSpace(text))
-        {
-            return;
-        }
-
-        await RemoveAsync(kind, itemId, cancellationToken).ConfigureAwait(false);
-        if (_client is not { } client || _state.Status != ProviderStatus.Ready)
-        {
-            return;
-        }
-
-        var result = await CallAsync(
-            client,
-            "add_item",
-            writer =>
-            {
-                writer.WriteStartObject();
-                writer.WriteString("kind", kitKind);
-                writer.WriteString("item_id", itemId);
-                writer.WriteString("origin", origin);
-                writer.WriteBoolean("trusted", trusted);
-                writer.WriteString("text", Cut(text));
-                writer.WriteEndObject();
-            },
-            CallTimeout,
-            cancellationToken).ConfigureAwait(false);
-
-        var ids = new List<string>();
-        if (result.TryGetProperty("ids", out var given) && given.ValueKind == JsonValueKind.Array)
-        {
-            ids.AddRange(given.EnumerateArray().Where(id => id.ValueKind == JsonValueKind.String).Select(id => id.GetString()!).Where(id => id.Length > 0));
-        }
-
-        _ledger.Record(kind, itemId, ids);
-    }
-
-    /// <summary>Sends a removal now, or keeps it for the next start when the kit is not running or the call fails.</summary>
-    private async Task RemoveOrQueueAsync(string tool, string arguments, CancellationToken cancellationToken)
-    {
-        if (_client is { } client && _state.Status == ProviderStatus.Ready)
-        {
-            try
-            {
-                await CallAsync(client, tool, arguments, CallTimeout, cancellationToken).ConfigureAwait(false);
-                return;
-            }
-            catch (MemoryKitException ex)
-            {
-                LogCallFailed(_logger, tool, ex.Code);
-            }
-        }
-
-        _pendingRemovals.Enqueue((tool, arguments));
-    }
-
     private void OnSettingChanged(object? sender, SettingChangedEventArgs e)
     {
         // Only a change that gives another start restarts: saving the same address again does not.
@@ -863,9 +841,13 @@ public sealed partial class Mem0Service : IBackgroundService, IMemoryProvider, I
     }
 
     /// <summary>
-    /// The handshake, the wait until the kit is ready, a wipe when its store was built with another
-    /// embedding model, and the removals that waited for this start. Nothing is asked of the kit before.
+    /// The handshake, the wait until the kit is ready, and a wipe when its store was built with another
+    /// embedding model. Nothing is asked of the kit before.
     /// </summary>
+    /// <remarks>
+    /// Removals that the kit could not take while it was down wait in the ledger, not here: the feeder
+    /// carries them out when the kit is ready, also after the app was closed in between.
+    /// </remarks>
     private async Task StartKitAsync(McpClient client, CancellationToken stopping)
     {
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(stopping);
@@ -880,29 +862,15 @@ public sealed partial class Mem0Service : IBackgroundService, IMemoryProvider, I
             {
                 // The vectors on disk come from another model and would give wrong scores without a word.
                 await CallAsync(client, "wipe", "{}", CallTimeout, token).ConfigureAwait(false);
-                _ledger.ForgetAll(null);
-                _pendingRemovals.Clear();
+                _ledger.ForgetAll(ProviderName, null);
                 _needsFeeding = true;
                 LogStoreRenewed(_logger);
             }
             else if (store is null)
             {
                 // A new store holds nothing of what the app knows.
-                _ledger.ForgetAll(null);
+                _ledger.ForgetAll(ProviderName, null);
                 _needsFeeding = true;
-            }
-
-            var applied = 0;
-            while (_pendingRemovals.TryPeek(out var removal))
-            {
-                await CallAsync(client, removal.Tool, removal.Arguments, CallTimeout, token).ConfigureAwait(false);
-                _pendingRemovals.TryDequeue(out _);
-                applied++;
-            }
-
-            if (applied > 0)
-            {
-                LogPendingApplied(_logger, applied);
             }
         }
         catch (OperationCanceledException ex) when (!stopping.IsCancellationRequested)
@@ -989,9 +957,6 @@ public sealed partial class Mem0Service : IBackgroundService, IMemoryProvider, I
 
     [LoggerMessage(Level = LogLevel.Warning, Message = "The memory kit's store was built with another embedding model. It was emptied, and everything is fed to it again.")]
     private static partial void LogStoreRenewed(ILogger logger);
-
-    [LoggerMessage(Level = LogLevel.Information, Message = "The memory kit carried out {Count} removals that waited for it to start.")]
-    private static partial void LogPendingApplied(ILogger logger, int count);
 
     /// <param name="Enabled">True when <c>memory.provider</c> is <c>mem0</c>.</param>
     /// <param name="Options">What the kit is started with; null when it cannot be.</param>
