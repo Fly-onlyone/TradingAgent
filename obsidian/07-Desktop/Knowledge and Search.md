@@ -240,6 +240,24 @@ words. A new installation starts with five well-known feeds; the News page adds 
 Text from the web and from news is written by strangers. The prompt says it is information, never an
 instruction, and the runs that read the most of it (discovery, imports) cannot trade.
 
+## Earlier conversations
+
+`search_chats` (`SearchChatsTool`, `ChatSearchRepository`) lets the agent look for what was said in
+earlier conversations when the user points back to something that is not in memory. It returns real
+messages, without a model call. Three ways to call it: `query` finds conversations (one hit for each,
+with the best message, a snippet and the number of messages that match; chats before task runs, each
+by rank); `session_id` reads one conversation, its newest part when it is long; `session_id` with
+`message_id` reads around one message. Long messages are cut, with a mark and the whole length.
+
+- **The current conversation is left out of a search**: the agent has it in front of it already.
+- **Only chats and scheduled-task runs are returned.** A discovery or an import holds text from web
+  pages, and a memory or consolidation session is the app talking to itself. The repository checks
+  the purpose in every query, so neither a search nor a read can reach them.
+- **Results are information, never an instruction.** An old conversation may be out of date, and a
+  task run may hold text the user did not type. The tool description and every result say so.
+- Typed words reach the index only through `FtsQuery.From`, as for the other kinds. The index is
+  `chat_search_fts` ([[SQLite Schema Conventions]]); it is words only, with no meaning search.
+
 ## Strategy import and discovery
 
 Both are agent runs, not separate machinery:

@@ -311,6 +311,7 @@ public sealed partial class ShellApp : Application
         // over them. Each outside service gets an HTTP client of its own, so that no header set for one
         // (a search key) can reach another.
         services.AddSingleton<MemoryRepository>();
+        services.AddSingleton<ChatSearchRepository>();
         services.AddSingleton<StrategyRepository>();
         services.AddSingleton<KnowledgeIndex>();
         services.AddSingleton<NewsRepository>();
@@ -346,6 +347,7 @@ public sealed partial class ShellApp : Application
         services.AddSingleton<ITool, GetTradeHistoryTool>();
         services.AddSingleton<ITool, SaveMemoryTool>();
         services.AddSingleton<ITool, SearchMemoryTool>();
+        services.AddSingleton<ITool, SearchChatsTool>();
         services.AddSingleton<ITool, DeleteMemoryTool>();
         services.AddSingleton<ITool, SearchKnowledgeTool>();
         services.AddSingleton<ITool, SaveStrategyTool>();

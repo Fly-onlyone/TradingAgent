@@ -1,8 +1,10 @@
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Logging;
 using TradingAgent.Core;
+using TradingAgent.Core.Agent;
 using TradingAgent.Core.Memory;
 using TradingAgent.Data.Admin;
+using TradingAgent.Data.Agent;
 using TradingAgent.Data.Knowledge;
 using TradingAgent.Data.Logging;
 using TradingAgent.Data.Trading;
@@ -228,5 +230,24 @@ public sealed class AdminStoreTests : IDisposable
         Assert.Equal(2, _admin.Categories().Single(category => category.Key == "strategies").Rows);
         Assert.Equal(-1, _admin.Delete("orders; DROP TABLE orders"));
         Assert.Equal(2, _admin.Delete("strategies"));
+    }
+
+    [Fact]
+    public void Deleting_the_chats_leaves_nothing_of_them_in_the_search_index()
+    {
+        var sessions = new AgentSessionRepository(_database, _time);
+        var messages = new SessionMessageRepository(_database, _time);
+        var session = sessions.Create();
+        messages.Append(session.Id, MessageRole.User, "Talk about the funding rate");
+        messages.Append(session.Id, MessageRole.Assistant, "The funding rate is paid every eight hours");
+        Assert.Equal(2, _database.Number("SELECT count(*) FROM chat_search;"));
+
+        Assert.Equal(1, _admin.Delete("chats"));
+
+        Assert.Equal(0, _database.Number("SELECT count(*) FROM chat_search;"));
+        Assert.Equal(0, _database.Number("SELECT count(*) FROM chat_search_fts WHERE chat_search_fts MATCH 'funding';"));
+        Assert.Empty(new ChatSearchRepository(_database).Search("funding", 5));
+        _admin.Compact();
+        Assert.Equal("ok", _admin.CheckIntegrity());
     }
 }
