@@ -31,6 +31,7 @@ using TradingAgent.App.Views;
 using TradingAgent.Core;
 using TradingAgent.Core.Agent;
 using TradingAgent.Core.Hosting;
+using TradingAgent.Core.Memory;
 using TradingAgent.Core.Secrets;
 using TradingAgent.Core.Settings;
 using TradingAgent.Core.Shell;
@@ -312,6 +313,7 @@ public sealed partial class ShellApp : Application
         // (a search key) can reach another.
         services.AddSingleton<MemoryRepository>();
         services.AddSingleton<ChatSearchRepository>();
+        services.AddSingleton<MemoryCursorRepository>();
         services.AddSingleton<StrategyRepository>();
         services.AddSingleton<KnowledgeIndex>();
         services.AddSingleton<NewsRepository>();
@@ -358,6 +360,9 @@ public sealed partial class ShellApp : Application
         services.AddSingleton<ITool, CreateTaskTool>();
         services.AddSingleton<ITool, ListTasksTool>();
         services.AddSingleton<ITool, PauseTaskTool>();
+        // Checked before every tool call, whichever runtime asks: a run that writes or merges memories
+        // can call no tool at all.
+        services.AddSingleton<IToolGate, SessionToolGate>();
         services.AddSingleton(provider => new ToolHost(
             provider.GetServices<ITool>(),
             provider.GetServices<IToolGate>(),
@@ -394,6 +399,11 @@ public sealed partial class ShellApp : Application
         services.AddSingleton<IBackgroundService>(provider => provider.GetRequiredService<AgentTaskScheduler>());
         services.AddSingleton<StrategyDiscovery>();
         services.AddSingleton<IBackgroundService>(provider => provider.GetRequiredService<StrategyDiscovery>());
+        // Before the trade learner, which hands it the chat of a closed trade; the chat screen hands it
+        // the chat the user left. Both know it as IMemoryAutoSave only.
+        services.AddSingleton<MemoryAutoSaver>();
+        services.AddSingleton<IMemoryAutoSave>(provider => provider.GetRequiredService<MemoryAutoSaver>());
+        services.AddSingleton<IBackgroundService>(provider => provider.GetRequiredService<MemoryAutoSaver>());
         services.AddSingleton<TradeLearner>();
         services.AddSingleton<IBackgroundService>(provider => provider.GetRequiredService<TradeLearner>());
         services.AddSingleton<PatternMiner>();

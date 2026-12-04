@@ -7,8 +7,9 @@ tags: [desktop, data]
 > One SQLite file replaces 25 MongoDB collections. The schema is created by the numbered scripts in
 > `src/TradingAgent.Data/Migrations/`: `0001_initial.sql` (everything), `0002_agent_core.sql`
 > (run state of replies and tool calls, the provider transcript),
-> `0003_memory_origin_and_search.sql` (who wrote what, and the search changes below) and
-> `0004_chat_search.sql` (the search index of past conversations).
+> `0003_memory_origin_and_search.sql` (who wrote what, and the search changes below),
+> `0004_chat_search.sql` (the search index of past conversations) and `0005_memory_autosave.sql`
+> (two columns for automatic memory saving).
 
 ## Conventions
 
@@ -63,6 +64,26 @@ session it was written in is deleted. Three columns say it:
 - Rows from before script 3 were filled in from what was known: the discovery cycles, the session
   kind, the title "Import a strategy", `strategies.auto_discovered`. A memory without a session
   counts as the user's, which is also what a memory becomes when its session is deleted.
+
+## Automatic memory saving
+
+Two columns, added by script 5 ([[Knowledge and Search]]):
+
+| Column | Says |
+|---|---|
+| `agent_memories.seen_at` | when the user first saw the memory on the Memory page; empty until then. A memory of origin `user` is seen from the start (`MemoryRepository.Add`); `MarkSeen` sets the rest |
+| `agent_sessions.memory_saved_through` | up to which message the chat was read for memories: the `timestamp` of the last message read, 0 for none |
+
+- **The cursor is a message timestamp** because a message has no other column that orders it.
+  Its key is a text id, the implicit rowid does not survive `VACUUM`, and two ids of the same
+  millisecond say nothing about order. `SessionMessageRepository.Append` gives every message of a
+  session a timestamp larger than the last one's, so "after the cursor" is `timestamp > cursor`,
+  exactly.
+- A reply keeps the timestamp it was started with. That is why a chat is not read while a reply is
+  being written in it: the cursor could pass a reply that has no text yet.
+- The cursor never moves back (`MemoryCursorRepository.Advance`).
+- Script 5 marked every stored memory as seen and set every cursor to the session's last message:
+  no chat from before the upgrade is read.
 
 ## Search
 

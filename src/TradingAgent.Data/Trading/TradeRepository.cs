@@ -155,6 +155,24 @@ public sealed class TradeRepository(Database database, TimeProvider time)
             ("$now", now.ToUnixTimeMilliseconds())) > 0;
     }
 
+    /// <summary>
+    /// The chat an order was placed from; null when it was placed from anything else (a scheduled task,
+    /// OKX itself) or its session is gone.
+    /// </summary>
+    /// <remarks>
+    /// Asked before a closed trade may become a memory: only a trade the user took part in tells
+    /// something about the user.
+    /// </remarks>
+    public string? ChatOfOrder(string orderId) =>
+        database.First(
+            """
+            SELECT s.id FROM orders AS o
+            JOIN agent_sessions AS s ON s.id = o.agent_session_id
+            WHERE o.id = $order AND s.purpose = 'chat';
+            """,
+            reader => reader.GetString(0),
+            ("$order", orderId));
+
     /// <summary>Stores a pattern in place of an earlier one of the same name.</summary>
     public void ReplacePattern(
         string name,

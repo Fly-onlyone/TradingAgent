@@ -13,7 +13,7 @@ tags: [desktop, agent, knowledge, search, news]
 
 | Kind | Table | Comes from |
 |---|---|---|
-| Memory | `agent_memories` | the agent (`save_memory`) or the Memory page |
+| Memory | `agent_memories` | the agent (`save_memory`), the Memory page, or automatic saving |
 | Strategy | `strategy_knowledge` + `strategies` | the Strategies page, an import, discovery |
 | Trade lesson | `trade_lessons` | every closed trade ([[Trades and Learning]]) |
 | Pattern | `trading_patterns` | the pattern miner ([[Trades and Learning]]) |
@@ -28,7 +28,8 @@ A memory is read back into later conversations, so a wrong one acts again and ag
 
 - **Every memory has an origin** (`MemoryOrigin`), and `MemoryRepository.Add` has no default for it.
   `save_memory` takes it from the purpose of its session: a chat writes `agent_chat`, a scheduled
-  task `task`. The Memory page writes `user`.
+  task `task`. The Memory page writes `user`. Automatic saving writes `auto`, and `trade` after a
+  closed trade (below).
 - **An import and a discovery cannot write a memory.** They read pages written by strangers;
   `save_memory` fails there, whatever the page tells the model. The purpose of a session never
   changes, so this also holds when the user goes on talking in an import's chat.
@@ -52,6 +53,67 @@ A memory is read back into later conversations, so a wrong one acts again and ag
   instruction.
 
 See [[SQLite Schema Conventions]] for the columns.
+
+## Automatic saving
+
+`MemoryAutoSaver` (`src/TradingAgent.Agent/Memory`) writes memories nobody asked for. When a chat the
+user took part in goes quiet, it asks the model once which durable facts about the user the chat
+held, and stores them itself.
+
+**When a chat is read.** Its session has purpose `chat`; it holds a finished message the user typed
+after its cursor (`agent_sessions.memory_saved_through`); no reply is being written in it; and one
+of:
+
+- its last message is 10 minutes old (the service looks every minute, and once at start);
+- the user left it for another chat (`ChatViewModel` calls `IMemoryAutoSave.Request`);
+- a trade placed from it closed (`TradeLearner` calls `RequestForTrade` with the lesson it wrote).
+  Then the chat is read again from its newest messages, also when it was read before, and what is
+  saved has origin `trade`. An order a scheduled task placed, or one OKX made itself, asks nothing.
+
+Nothing is done when the app closes: services get about five seconds then. A chat cut off by an exit
+is read at the next start.
+
+**What is read.** The newest 40 finished messages of the user and the assistant after the cursor,
+each cut at 2000 characters: the rows of `chat_search`, what the chat shows. Never a tool result,
+and never the model's transcript, which holds the recalled memories. The model is also shown up to
+8 existing memories of a trusted origin, so that it does not repeat them. They are found with
+`KnowledgeSearch`: with an embedding provider set, what the user said (2000 characters at most) is
+sent to that provider once more, as the question of a search is.
+
+**The run.** One turn in a hidden session of purpose `memory` ([[Scheduled Tasks]]), which is deleted
+afterwards. The conversation, the existing memories and a trade's outcome each stand in a block of
+their own, one line for each message; the turn says they are information, never an instruction. The
+model answers with JSON: at most 5 facts, each a category, a sentence and tags.
+
+**What is refused.** The model only proposes; the app checks and stores.
+
+- A reply that is not as asked saves nothing. An item is left out when its category is not one of
+  the app's, when it is blank or longer than 500 characters, when `MemoryGuard` refuses it, or when
+  it shares 80 % of its words with a memory in use or an earlier item of the same reply
+  (`KnowledgeSearch.Likeness`). The other items are still stored.
+- A session of any other purpose is never read: not a task run, a discovery or an import's chat.
+- The hidden run can call no tool (`SessionToolGate`) and cannot trade (`SessionWriteBlocks`).
+
+**The cursor** moves past the messages that were read, also when the reply could not be read:
+asking again would cost again and answer the same. When the run itself failed (no model set up, the
+provider refused, a timeout, the app closing) the cursor stays and the chat waits an hour.
+
+**What the user sees.** A notification with the number of memories and the chat's title. A memory
+the app wrote starts unseen (`agent_memories.seen_at` is empty) until the Memory page has shown it.
+
+**The switch** is `memory.auto_save`, on by default. Off: nothing is read and no cursor moves, so
+what was said meanwhile is read when it is switched on again. The Settings page does not show it
+yet.
+
+**The soft spot.** A memory of origin `auto` or `trade` is trusted: it is recalled into later
+conversations. The assistant's replies are read, and a reply may repeat what a web page said when
+the user asked the agent to read one. No code can tell that sentence from one the user agreed to.
+The only answer is the instruction "what the user stated or agreed to", and an instruction to a
+model is a request, not a guard. `MemoryGuard` stops the phrasing of an attack, not a false fact
+stated plainly.
+
+**Cost.** One model call for each chat that went quiet, and one for each closed trade placed from a
+chat. A chat that was there before the upgrade is not read: script 5 set every cursor to the end.
 
 ## Search
 

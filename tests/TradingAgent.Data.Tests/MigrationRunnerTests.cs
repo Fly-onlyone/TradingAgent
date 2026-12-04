@@ -1,3 +1,4 @@
+using TradingAgent.Data.Agent;
 using Xunit;
 
 namespace TradingAgent.Data.Tests;
@@ -132,6 +133,52 @@ public sealed class MigrationRunnerTests
         // The unfinished reply enters the index when it finishes.
         temp.Execute("UPDATE agent_session_messages SET status = 'complete' WHERE id = 'm00000000000000000000003';");
         Assert.Equal(2, temp.Scalar<long>("SELECT count(*) FROM chat_search_fts WHERE chat_search_fts MATCH 'solana';"));
+    }
+
+    [Fact]
+    public void A_database_of_version_four_keeps_its_rows_and_none_of_its_chats_is_read_for_memories()
+    {
+        using var temp = new TempDatabase(initialize: false);
+        using (var connection = temp.Database.Open())
+        {
+            Assert.Equal(4, MigrationRunner.Apply(connection, [.. MigrationRunner.LoadEmbedded().Take(4)]));
+        }
+
+        temp.Execute(
+            """
+            INSERT INTO agent_sessions (id, session_kind, title, started_at, purpose) VALUES
+                ('s00000000000000000000001', 'chat', 'About leverage', 1, 'chat'),
+                ('s00000000000000000000002', 'chat', 'Never written in', 1, 'chat');
+            INSERT INTO agent_session_messages (id, session_id, role, content, timestamp, status, created_at, updated_at) VALUES
+                ('m00000000000000000000001', 's00000000000000000000001', 'user', 'I never use more than 2x leverage.', 10, 'complete', 10, 10),
+                ('m00000000000000000000002', 's00000000000000000000001', 'assistant', 'Noted.', 11, 'complete', 11, 11);
+            INSERT INTO agent_memories (id, category, content, origin, pinned, created_at, updated_at) VALUES
+                ('a00000000000000000000001', 'preference', 'The user never uses more than 2x leverage.', 'agent_chat', 1, 5, 6);
+            """);
+
+        temp.Database.Initialize();
+
+        Assert.Equal(MigrationRunner.LoadEmbedded().Count, temp.Database.SchemaVersion);
+        // The rows are as they were.
+        Assert.Equal(2, temp.Scalar<long>("SELECT count(*) FROM agent_session_messages;"));
+        Assert.Equal(
+            "preference|The user never uses more than 2x leverage.|agent_chat|1|5|6",
+            temp.Scalar<string>("SELECT category || '|' || content || '|' || origin || '|' || pinned || '|' || created_at || '|' || updated_at FROM agent_memories;"));
+        // What was there counts as seen, and as read: the cursor stands on the last message.
+        Assert.Equal(1, temp.Scalar<long>("SELECT count(*) FROM agent_memories WHERE seen_at IS NOT NULL;"));
+        Assert.Equal(11, temp.Scalar<long>("SELECT memory_saved_through FROM agent_sessions WHERE id = 's00000000000000000000001';"));
+        Assert.Equal(0, temp.Scalar<long>("SELECT memory_saved_through FROM agent_sessions WHERE id = 's00000000000000000000002';"));
+        var chats = new MemoryCursorRepository(temp.Database);
+        Assert.Empty(chats.Unread());
+
+        // What is said after the upgrade is after the cursor.
+        temp.Execute(
+            """
+            INSERT INTO agent_session_messages (id, session_id, role, content, timestamp, status, created_at, updated_at) VALUES
+                ('m00000000000000000000003', 's00000000000000000000001', 'user', 'And I only trade spot.', 12, 'complete', 12, 12);
+            """);
+        Assert.Equal("s00000000000000000000001", Assert.Single(chats.Unread()).SessionId);
+        Assert.Equal("m00000000000000000000003", Assert.Single(chats.After("s00000000000000000000001", 11, 40)).MessageId);
     }
 
     [Fact]

@@ -41,6 +41,38 @@ public sealed class KnowledgeStoreTests : IDisposable
         Assert.False(memories.Delete(kept.Id));
     }
 
+    [Fact]
+    public void Only_a_memory_the_user_typed_is_seen_from_the_start_and_seeing_is_recorded_once()
+    {
+        var memories = new MemoryRepository(_temp.Database, _time);
+        var typed = memories.Add("preference", "The user trades spot only.", MemoryOrigin.User);
+        var unseen = Enum.GetValues<MemoryOrigin>()
+            .Where(origin => origin != MemoryOrigin.User)
+            .Select(origin => memories.Add("general", $"Written by {origin}.", origin))
+            .ToList();
+
+        Assert.Equal(_time.Now.ToUnixTimeMilliseconds(), typed.SeenAt);
+        Assert.Equal(typed.SeenAt, memories.Get(typed.Id)!.SeenAt);
+        Assert.All(unseen, memory => Assert.Null(memories.Get(memory.Id)!.SeenAt));
+
+        // By ids: those and no others. An id that does not exist counts for nothing.
+        _time.Now += TimeSpan.FromMinutes(5);
+        Assert.Equal(0, memories.MarkSeen([]));
+        Assert.Equal(2, memories.MarkSeen([unseen[0].Id, unseen[1].Id, typed.Id, "no-such-memory"]));
+        Assert.Equal(_time.Now.ToUnixTimeMilliseconds(), memories.Get(unseen[0].Id)!.SeenAt);
+        Assert.Null(memories.Get(unseen[2].Id)!.SeenAt);
+        // Looking at a memory does not make it newer.
+        Assert.Equal(unseen[0].UpdatedAt, memories.Get(unseen[0].Id)!.UpdatedAt);
+
+        // All: the rest, and the first time of the others stays.
+        var first = memories.Get(unseen[0].Id)!.SeenAt;
+        _time.Now += TimeSpan.FromMinutes(5);
+        Assert.Equal(unseen.Count - 2, memories.MarkSeen());
+        Assert.Equal(first, memories.Get(unseen[0].Id)!.SeenAt);
+        Assert.Equal(0, memories.MarkSeen());
+        Assert.All(memories.List(null, 50), memory => Assert.NotNull(memory.SeenAt));
+    }
+
     [Theory]
     [InlineData("\"unbalanced")]
     [InlineData("NEAR(a b)")]

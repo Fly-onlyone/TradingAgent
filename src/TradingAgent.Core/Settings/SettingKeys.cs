@@ -88,6 +88,12 @@ public static class SettingKeys
     public static readonly SettingKey<int> SessionRetentionDays = new("sessions.retention_days", 0, Json.Int32);
     public static readonly SettingKey<long?> SessionCleanupLastRunAt = new("sessions.cleanup_last_run_at", null, Json.NullableInt64);
 
+    /// <summary>
+    /// True lets the app read a chat that went quiet and save what it holds about the user as memories.
+    /// False: a memory exists only when the agent or the user writes one.
+    /// </summary>
+    public static readonly SettingKey<bool> MemoryAutoSave = new("memory.auto_save", true, Json.Boolean);
+
     // Strategy auto-discovery
     public static readonly SettingKey<bool> AutoDiscoverEnabled = new("auto_discover.enabled", false, Json.Boolean);
     public static readonly SettingKey<int> AutoDiscoverIntervalHours = new("auto_discover.interval_hours", 6, Json.Int32);

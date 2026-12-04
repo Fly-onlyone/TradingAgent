@@ -8,6 +8,7 @@ using TradingAgent.Agent.Tools;
 using TradingAgent.App.ViewModels;
 using TradingAgent.Core;
 using TradingAgent.Core.Agent;
+using TradingAgent.Core.Memory;
 using TradingAgent.Core.Secrets;
 using TradingAgent.Core.Settings;
 using TradingAgent.Data;
@@ -284,8 +285,61 @@ public sealed class ChatViewModelTests : IDisposable
         Assert.Single(_agent.Sessions.ListRecent(10));
     }
 
+    [Fact]
+    public void Leaving_a_chat_asks_for_it_to_be_read_for_memories()
+    {
+        var first = _agent.Sessions.Create(title: "First");
+        var second = _agent.Sessions.Create(title: "Second");
+        var asked = new AskedChats();
+        using var chat = new ChatViewModel(_agent.Sessions, _agent.Messages, _agent.Runner, _agent.Questions, _agent.Events, action => action(), autoSave: asked);
+
+        // Opening a chat leaves none.
+        chat.SelectedSession = chat.Sessions.Single(session => session.Id == first.Id);
+        Assert.Empty(asked.Sessions);
+
+        // For another chat, and for a new one.
+        chat.SelectedSession = chat.Sessions.Single(session => session.Id == second.Id);
+        Assert.Equal([first.Id], asked.Sessions);
+        chat.NewChat();
+        Assert.Equal([first.Id, second.Id], asked.Sessions);
+
+        // Choosing the chat that is shown already leaves nothing.
+        chat.SelectedSession = chat.Sessions.Single(session => session.Id == first.Id);
+        chat.SelectedSession = chat.Sessions.Single(session => session.Id == first.Id);
+        Assert.Equal(2, asked.Sessions.Count);
+    }
+
+    [Fact]
+    public async Task The_hidden_session_of_a_memory_run_never_appears_among_the_chats()
+    {
+        // One left behind by an earlier run of the app, and one that runs while the screen is open.
+        _agent.Sessions.Create(SessionKind.Subagent, "Automatic memory saving", purpose: SessionPurpose.Memory);
+        var listed = _agent.Sessions.Create(title: "A chat");
+        using var chat = NewChat();
+        Assert.Equal([listed.Id], chat.Sessions.Select(session => session.Id));
+        chat.SelectedSession = chat.Sessions[0];
+
+        var hidden = _agent.Sessions.Create(SessionKind.Subagent, "Automatic memory saving", purpose: SessionPurpose.Memory);
+        await _agent.Runner.RunAsync(hidden.Id, "Read this conversation.", TestContext.Current.CancellationToken);
+        // The events of the chat arrive after those of the hidden run: when they are shown, the others were handled.
+        await _agent.Runner.RunAsync(listed.Id, "Hello", TestContext.Current.CancellationToken);
+        await AgentHarness.Eventually(() => chat is { IsRunning: false, Messages.Count: 2 } && chat.Messages[1].Footer.Length > 0, "the chat's run was followed");
+
+        Assert.Equal([listed.Id], chat.Sessions.Select(session => session.Id));
+        Assert.Equal(["Hello", "Hello."], chat.Messages.Select(message => message.Content));
+    }
+
     private ChatViewModel NewChat() =>
         new(_agent.Sessions, _agent.Messages, _agent.Runner, _agent.Questions, _agent.Events, action => action());
+
+    private sealed class AskedChats : IMemoryAutoSave
+    {
+        public List<string> Sessions { get; } = [];
+
+        public void Request(string sessionId) => Sessions.Add(sessionId);
+
+        public void RequestForTrade(string sessionId, string lesson) => throw new InvalidOperationException("The chat screen knows nothing of trades.");
+    }
 }
 
 public sealed class SettingsViewModelTests : IDisposable
