@@ -490,7 +490,8 @@ public sealed partial class KnowledgeSearch(
     public const double HalfLifeDays = 30;
 
     /// <summary>Vectors less alike than this are not a match at all.</summary>
-    private const double MinimumSimilarity = 0.25;
+    /// <remarks>The memory kit's search is asked for the same bar: it compares vectors of the same model.</remarks>
+    public const double MinimumSimilarity = 0.25;
 
     /// <summary>
     /// Each way of searching brings this many times the results asked for, per kind. The final order is

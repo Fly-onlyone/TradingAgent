@@ -24,6 +24,9 @@ public static class MemoryKitConfiguration
 {
     public const string Mem0 = "mem0";
 
+    /// <summary>The longest model name the kit takes. It refuses a longer one and exits, so it is not started with one.</summary>
+    public const int MaxModelName = 300;
+
     /// <summary>The options, or null with <paramref name="reason"/> set to a sentence for the user.</summary>
     /// <remarks>Does not look at <c>memory.provider</c>: the caller decides whether the kit is wanted at all.</remarks>
     public static MemoryKitLaunchOptions? Read(ISettingsStore settings, out string? reason)
@@ -47,6 +50,12 @@ public static class MemoryKitConfiguration
 
         var chatUrl = settings.GetValue(SettingKeys.MemoryProviderChatUrl).Trim();
         var chatModel = settings.GetValue(SettingKeys.MemoryProviderChatModel).Trim();
+        if (embedModel.Length > MaxModelName || chatModel.Length > MaxModelName)
+        {
+            reason = Mem0Service.ModelNameTooLong;
+            return null;
+        }
+
         // A chat address that is typed is checked even without a model: it is never passed on, but the
         // user should hear that it would not be used.
         if (!LoopbackAddress.IsLocal(embedUrl) || (chatUrl.Length > 0 && !LoopbackAddress.IsLocal(chatUrl)))

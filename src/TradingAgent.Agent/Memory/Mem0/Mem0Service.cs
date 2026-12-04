@@ -3,6 +3,7 @@ using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using Microsoft.Extensions.Logging;
+using TradingAgent.Agent.Knowledge;
 using TradingAgent.Agent.Mcp;
 using TradingAgent.Core;
 using TradingAgent.Core.Agent;
@@ -53,6 +54,8 @@ public sealed partial class Mem0Service : IBackgroundService, IMemoryProvider, I
 
     public const string KitMissing = "The memory kit is not part of this installation.";
 
+    public const string ModelNameTooLong = "The memory service takes model names of at most 300 characters, and a model name in its settings is longer.";
+
     public const string ModelServerDown = "The model server does not answer. The memory service tries again in a moment.";
 
     public const string StartingUp = "The memory service is starting.";
@@ -69,13 +72,25 @@ public sealed partial class Mem0Service : IBackgroundService, IMemoryProvider, I
     /// <summary>The longest wait for <c>add_turn</c>: a local chat model reads a long extraction prompt.</summary>
     public static readonly TimeSpan TurnTimeout = TimeSpan.FromMinutes(5);
 
-    /// <summary>How long a start may take, the embedding probe of the kit included.</summary>
+    /// <summary>How long the handshake of a start may take.</summary>
     public static readonly TimeSpan StartTimeout = TimeSpan.FromSeconds(60);
+
+    /// <summary>
+    /// The longest wait for a call that may wait for the embedding server: <c>status</c> (the kit's
+    /// probe), every write that embeds, and the calls that queue behind one.
+    /// </summary>
+    /// <remarks>
+    /// The kit gives one embedding request 60 s and tries it once more, so such a call can take two
+    /// minutes while the server hangs. A shorter wait here gives up while the kit goes on: an item
+    /// would then be stored without the ledger knowing its id, a copy that no removal ever finds.
+    /// </remarks>
+    public static readonly TimeSpan ModelCallTimeout = TimeSpan.FromSeconds(150);
+
+    /// <summary>The longest pause between two questions whether the kit is ready.</summary>
+    private static readonly TimeSpan _longestReadyPoll = TimeSpan.FromSeconds(30);
 
     private static readonly TimeSpan[] _restartDelays =
         [TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(15), TimeSpan.FromSeconds(60)];
-
-    private static readonly TimeSpan _readyPoll = TimeSpan.FromSeconds(2);
 
     /// <summary>The settings a running kit was started from. A change of one of them may need a new start.</summary>
     private static readonly HashSet<string> _watched = new(StringComparer.Ordinal)
@@ -162,8 +177,15 @@ public sealed partial class Mem0Service : IBackgroundService, IMemoryProvider, I
     /// </summary>
     public bool NeedsFeeding => _needsFeeding;
 
-    /// <summary>The longest wait for a call other than <c>add_turn</c>. Tests set a shorter one.</summary>
+    /// <summary>The longest wait for a call that reads only (<c>search</c>, <c>list</c>). Tests set a shorter one.</summary>
     public TimeSpan CallTimeout { get; init; } = TimeSpan.FromSeconds(10);
+
+    /// <summary>The longest wait for a call that writes, or asks whether the kit is ready. Tests set a shorter one.</summary>
+    /// <remarks>See <see cref="ModelCallTimeout"/>, its value outside tests.</remarks>
+    public TimeSpan WriteTimeout { get; init; } = ModelCallTimeout;
+
+    /// <summary>The first pause between two questions whether the kit is ready; it doubles up to 30 s. Tests set a shorter one.</summary>
+    public TimeSpan ReadyPoll { get; init; } = TimeSpan.FromSeconds(2);
 
     /// <summary>Called by the feeder once everything was fed again.</summary>
     public void FeedingDone() => _needsFeeding = false;
@@ -229,8 +251,16 @@ public sealed partial class Mem0Service : IBackgroundService, IMemoryProvider, I
     /// not ready, fails or is late; never an exception.
     /// </summary>
     /// <remarks>
+    /// <para>
     /// A fed item comes back under its own kind and id, so the manager drops it when the built-in
     /// provider found it too. A fact comes back as <see cref="KnowledgeKinds.Fact"/> under the kit's id.
+    /// </para>
+    /// <para>
+    /// The kit is asked for the bar of the built-in recall
+    /// (<see cref="BuiltInMemoryProvider.RecallMinimumSimilarity"/>): both compare vectors of the same
+    /// embedding model by cosine. Mem0's own bar is 0.1, and a real model calls small talk and a trading
+    /// note about 0.3 alike, so without it every "thanks" would recall the closest notes.
+    /// </para>
     /// </remarks>
     public async Task<IReadOnlyList<RecalledItem>> RecallAsync(RecallRequest request, CancellationToken cancellationToken)
     {
@@ -248,7 +278,12 @@ public sealed partial class Mem0Service : IBackgroundService, IMemoryProvider, I
 
         try
         {
-            var result = await CallAsync(client, "search", writer => WriteSearch(writer, request.Query, request.Limit, kinds: null, trustedOnly: true), wait, cancellationToken)
+            var result = await CallAsync(
+                    client,
+                    "search",
+                    writer => WriteSearch(writer, request.Query, request.Limit, kinds: null, trustedOnly: true, BuiltInMemoryProvider.RecallMinimumSimilarity),
+                    wait,
+                    cancellationToken)
                 .ConfigureAwait(false);
             return Results(result);
         }
@@ -269,6 +304,11 @@ public sealed partial class Mem0Service : IBackgroundService, IMemoryProvider, I
     /// What the kit finds for a question the agent asked, trusted or not, each marked. Empty when the kit
     /// is not ready, fails or is late.
     /// </summary>
+    /// <remarks>
+    /// With the bar of the built-in search (<see cref="KnowledgeSearch.MinimumSimilarity"/>), for the
+    /// reason given at <see cref="RecallAsync"/>: the results are interleaved with the built-in ones, and
+    /// what Mem0's bar of 0.1 lets through would push those down.
+    /// </remarks>
     public async Task<IReadOnlyList<RecalledItem>> SearchAsync(MemorySearchRequest request, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(request);
@@ -289,7 +329,12 @@ public sealed partial class Mem0Service : IBackgroundService, IMemoryProvider, I
 
         try
         {
-            var result = await CallAsync(client, "search", writer => WriteSearch(writer, request.Query, request.Limit, kinds, trustedOnly: false), CallTimeout, cancellationToken)
+            var result = await CallAsync(
+                    client,
+                    "search",
+                    writer => WriteSearch(writer, request.Query, request.Limit, kinds, trustedOnly: false, KnowledgeSearch.MinimumSimilarity),
+                    CallTimeout,
+                    cancellationToken)
                 .ConfigureAwait(false);
             return Results(result);
         }
@@ -375,12 +420,13 @@ public sealed partial class Mem0Service : IBackgroundService, IMemoryProvider, I
         // Deleted first: should the trust call then fail, nothing that failed the check is left behind.
         if (bad.Count > 0)
         {
-            await CallAsync(client, "delete", writer => WriteIds(writer, bad), CallTimeout, cancellationToken).ConfigureAwait(false);
+            await CallAsync(client, "delete", writer => WriteIds(writer, bad), WriteTimeout, cancellationToken).ConfigureAwait(false);
         }
 
         if (good.Count > 0)
         {
-            await CallAsync(client, "trust", writer => WriteIds(writer, good), CallTimeout, cancellationToken).ConfigureAwait(false);
+            // Each trusted fact costs the kit one embedding call: it re-embeds on a change of marks.
+            await CallAsync(client, "trust", writer => WriteIds(writer, good), WriteTimeout, cancellationToken).ConfigureAwait(false);
         }
 
         LogTurnChecked(_logger, turn.SessionId, good.Count, bad.Count);
@@ -458,7 +504,7 @@ public sealed partial class Mem0Service : IBackgroundService, IMemoryProvider, I
                 writer.WriteString("text", Cut(text));
                 writer.WriteEndObject();
             },
-            CallTimeout,
+            WriteTimeout,
             cancellationToken).ConfigureAwait(false);
         return result.TryGetProperty("updated", out var updated) && updated.ValueKind == JsonValueKind.True;
     }
@@ -469,7 +515,7 @@ public sealed partial class Mem0Service : IBackgroundService, IMemoryProvider, I
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(id);
         var client = ReadyClient();
-        var result = await CallAsync(client, "delete", writer => WriteIds(writer, [id]), CallTimeout, cancellationToken).ConfigureAwait(false);
+        var result = await CallAsync(client, "delete", writer => WriteIds(writer, [id]), WriteTimeout, cancellationToken).ConfigureAwait(false);
         return result.TryGetProperty("deleted", out var deleted) && deleted.TryGetInt32(out var count) && count > 0;
     }
 
@@ -511,7 +557,7 @@ public sealed partial class Mem0Service : IBackgroundService, IMemoryProvider, I
                 writer.WriteString("text", Cut(item.Text));
                 writer.WriteEndObject();
             },
-            CallTimeout,
+            WriteTimeout,
             cancellationToken).ConfigureAwait(false);
 
         var ids = new List<string>();
@@ -534,7 +580,7 @@ public sealed partial class Mem0Service : IBackgroundService, IMemoryProvider, I
         if (ids.Count > 0)
         {
             var client = ReadyClient();
-            await CallAsync(client, "delete", writer => WriteIds(writer, ids), CallTimeout, cancellationToken).ConfigureAwait(false);
+            await CallAsync(client, "delete", writer => WriteIds(writer, ids), WriteTimeout, cancellationToken).ConfigureAwait(false);
         }
 
         // Only after the kit took it: a removal that failed must still be found in the ledger.
@@ -568,7 +614,8 @@ public sealed partial class Mem0Service : IBackgroundService, IMemoryProvider, I
 
                 writer.WriteEndObject();
             },
-            CallTimeout,
+            // A full wipe waits in the kit for every call under way, a chat turn's extraction too.
+            kitKind is null ? TurnTimeout : WriteTimeout,
             cancellationToken).ConfigureAwait(false);
         _ledger.ForgetAll(ProviderName, kind);
     }
@@ -609,7 +656,7 @@ public sealed partial class Mem0Service : IBackgroundService, IMemoryProvider, I
         writer.WriteEndObject();
     }
 
-    private static void WriteSearch(Utf8JsonWriter writer, string query, int limit, IReadOnlyList<string>? kinds, bool trustedOnly)
+    private static void WriteSearch(Utf8JsonWriter writer, string query, int limit, IReadOnlyList<string>? kinds, bool trustedOnly, double minSimilarity)
     {
         writer.WriteStartObject();
         writer.WriteString("query", Cut(query));
@@ -626,6 +673,7 @@ public sealed partial class Mem0Service : IBackgroundService, IMemoryProvider, I
         }
 
         writer.WriteBoolean("trusted_only", trustedOnly);
+        writer.WriteNumber("min_similarity", minSimilarity);
         writer.WriteEndObject();
     }
 
@@ -764,6 +812,13 @@ public sealed partial class Mem0Service : IBackgroundService, IMemoryProvider, I
         while (!stopping.IsCancellationRequested)
         {
             var restart = Volatile.Read(ref _restart);
+            if (restart.Task.IsCompleted)
+            {
+                // Asked for before this pass read the settings, which it does now: answered already.
+                Interlocked.CompareExchange(ref _restart, NewSignal(), restart);
+                restart = Volatile.Read(ref _restart);
+            }
+
             var wanted = Read();
             _running = wanted;
             try
@@ -782,21 +837,24 @@ public sealed partial class Mem0Service : IBackgroundService, IMemoryProvider, I
                     var client = new McpClient(transport, _logger, TurnTimeout);
                     try
                     {
-                        await StartKitAsync(client, stopping).ConfigureAwait(false);
-                        _client = client;
-                        failures = 0;
-                        var hasChat = wanted.Options.HasChat;
-                        LogReady(_logger, hasChat);
-                        SetState(ProviderStatus.Ready, MemoryAvailability.Usable, hasChat ? ReadyWithChat : ReadyWithoutChat, hasChat);
-                        if (_needsFeeding)
+                        // False: a setting changed while the kit waited for its model server.
+                        if (await StartKitAsync(client, restart.Task, stopping).ConfigureAwait(false))
                         {
-                            FeedingNeeded?.Invoke(this, EventArgs.Empty);
-                        }
+                            _client = client;
+                            failures = 0;
+                            var hasChat = wanted.Options.HasChat;
+                            LogReady(_logger, hasChat);
+                            SetState(ProviderStatus.Ready, MemoryAvailability.Usable, hasChat ? ReadyWithChat : ReadyWithoutChat, hasChat);
+                            if (_needsFeeding)
+                            {
+                                FeedingNeeded?.Invoke(this, EventArgs.Empty);
+                            }
 
-                        var ended = await Task.WhenAny(client.Closed, restart.Task, Task.Delay(Timeout.InfiniteTimeSpan, stopping)).ConfigureAwait(false);
-                        if (ended == client.Closed && !stopping.IsCancellationRequested)
-                        {
-                            throw new MemoryKitException(MemoryKitException.Connection, StoppedUnexpectedly);
+                            var ended = await Task.WhenAny(client.Closed, restart.Task, Task.Delay(Timeout.InfiniteTimeSpan, stopping)).ConfigureAwait(false);
+                            if (ended == client.Closed && !stopping.IsCancellationRequested)
+                            {
+                                throw new MemoryKitException(MemoryKitException.Connection, StoppedUnexpectedly);
+                            }
                         }
                     }
                     finally
@@ -845,23 +903,37 @@ public sealed partial class Mem0Service : IBackgroundService, IMemoryProvider, I
     /// embedding model. Nothing is asked of the kit before.
     /// </summary>
     /// <remarks>
+    /// <para>
     /// Removals that the kit could not take while it was down wait in the ledger, not here: the feeder
     /// carries them out when the kit is ready, also after the app was closed in between.
+    /// </para>
+    /// <para>
+    /// The kit answers <c>status</c> with <c>store: null</c> while its store holds nothing, and with
+    /// <c>matches: false</c> when it was built with another embedding model. Until that store is wiped
+    /// the kit refuses every search and every addition (<c>not_ready</c>), so the wipe comes first.
+    /// </para>
     /// </remarks>
-    private async Task StartKitAsync(McpClient client, CancellationToken stopping)
+    /// <returns>True when the kit is ready; false when a restart was asked for while it waited.</returns>
+    private async Task<bool> StartKitAsync(McpClient client, Task restart, CancellationToken stopping)
     {
-        using var limit = CancellationTokenSource.CreateLinkedTokenSource(stopping);
-        limit.CancelAfter(StartTimeout);
-        var token = limit.Token;
         try
         {
-            await client.InitializeAsync("trading-agent", _info.Version, token).ConfigureAwait(false);
-            var status = await WaitReadyAsync(client, token, stopping).ConfigureAwait(false);
+            using (var limit = CancellationTokenSource.CreateLinkedTokenSource(stopping))
+            {
+                limit.CancelAfter(StartTimeout);
+                await client.InitializeAsync("trading-agent", _info.Version, limit.Token).ConfigureAwait(false);
+            }
+
+            if (await WaitReadyAsync(client, restart, stopping).ConfigureAwait(false) is not { } status)
+            {
+                return false;
+            }
+
             var store = status.TryGetProperty("store", out var given) && given.ValueKind == JsonValueKind.Object ? given : (JsonElement?)null;
             if (store is { } built && built.TryGetProperty("matches", out var matches) && matches.ValueKind == JsonValueKind.False)
             {
                 // The vectors on disk come from another model and would give wrong scores without a word.
-                await CallAsync(client, "wipe", "{}", CallTimeout, token).ConfigureAwait(false);
+                await CallAsync(client, "wipe", "{}", WriteTimeout, stopping).ConfigureAwait(false);
                 _ledger.ForgetAll(ProviderName, null);
                 _needsFeeding = true;
                 LogStoreRenewed(_logger);
@@ -872,6 +944,8 @@ public sealed partial class Mem0Service : IBackgroundService, IMemoryProvider, I
                 _ledger.ForgetAll(ProviderName, null);
                 _needsFeeding = true;
             }
+
+            return true;
         }
         catch (OperationCanceledException ex) when (!stopping.IsCancellationRequested)
         {
@@ -884,34 +958,69 @@ public sealed partial class Mem0Service : IBackgroundService, IMemoryProvider, I
     }
 
     /// <summary>
-    /// Asks <c>status</c> until the kit says it is ready. A kit that never does within the start time
-    /// is waiting for a model server that does not answer.
+    /// Asks <c>status</c> until the kit says it is ready, with a pause that doubles up to 30 s. Null when a
+    /// restart was asked for meanwhile.
     /// </summary>
-    private async Task<JsonElement> WaitReadyAsync(McpClient client, CancellationToken token, CancellationToken stopping)
+    /// <remarks>
+    /// A kit whose embedding server did not answer at its start stays up and answers <c>ready: false</c>
+    /// (with <c>dimension</c>, <c>store</c> and <c>count</c> null, and <c>error: model_server</c>); it
+    /// becomes ready by itself at a later call once the server answers. So it is asked again, not
+    /// started again, and the user is told that the model server does not answer. Each question makes
+    /// the kit try the server once more. A kit that names another error is started again.
+    /// </remarks>
+    /// <exception cref="MemoryKitException">The kit stopped, failed or did not answer.</exception>
+    private async Task<JsonElement?> WaitReadyAsync(McpClient client, Task restart, CancellationToken stopping)
     {
-        try
+        var pause = ReadyPoll;
+        var waiting = false;
+        while (true)
         {
-            while (true)
+            JsonElement? status = null;
+            try
             {
-                try
+                status = await CallAsync(client, "status", "{}", WriteTimeout, stopping).ConfigureAwait(false);
+            }
+            catch (MemoryKitException ex) when (ex.Code == MemoryKitException.NotReady)
+            {
+                // Still loading: asked again below.
+            }
+
+            if (status is { } answer)
+            {
+                if (answer.TryGetProperty("ready", out var ready) && ready.ValueKind == JsonValueKind.True)
                 {
-                    var status = await CallAsync(client, "status", "{}", StartTimeout, token).ConfigureAwait(false);
-                    if (status.TryGetProperty("ready", out var ready) && ready.ValueKind == JsonValueKind.True)
-                    {
-                        return status;
-                    }
-                }
-                catch (MemoryKitException ex) when (ex.Code == MemoryKitException.NotReady)
-                {
-                    // Still starting: asked again below.
+                    return answer;
                 }
 
-                await Task.Delay(_readyPoll, _time, token).ConfigureAwait(false);
+                // The store failed to open (its database, or a Node that does not fit the native module):
+                // no model server fixes that, so the kit is started again, after a growing wait.
+                if (Text(answer, "error") is { } code && code != MemoryKitException.ModelServer)
+                {
+                    throw MemoryKitException.FromCode(code);
+                }
+
+                if (!waiting)
+                {
+                    waiting = true;
+                    LogWaitingForModelServer(_logger);
+                }
+
+                SetState(ProviderStatus.Failed, MemoryAvailability.Usable, ModelServerDown, hasChat: false);
             }
-        }
-        catch (OperationCanceledException ex) when (!stopping.IsCancellationRequested)
-        {
-            throw new MemoryKitException(MemoryKitException.ModelServer, ModelServerDown, ex);
+
+            var ended = await Task.WhenAny(client.Closed, restart, Task.Delay(pause, _time, stopping)).ConfigureAwait(false);
+            stopping.ThrowIfCancellationRequested();
+            if (ended == restart)
+            {
+                return null;
+            }
+
+            if (ended == client.Closed)
+            {
+                throw new MemoryKitException(MemoryKitException.Connection, StoppedUnexpectedly);
+            }
+
+            pause = pause * 2 < _longestReadyPoll ? pause * 2 : _longestReadyPoll;
         }
     }
 
@@ -954,6 +1063,9 @@ public sealed partial class Mem0Service : IBackgroundService, IMemoryProvider, I
 
     [LoggerMessage(Level = LogLevel.Information, Message = "The memory kit extracted facts from a turn of chat {SessionId}: {Trusted} trusted, {Removed} removed by the check.")]
     private static partial void LogTurnChecked(ILogger logger, string sessionId, int trusted, int removed);
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "The memory kit is up and waits for its embedding server, which does not answer.")]
+    private static partial void LogWaitingForModelServer(ILogger logger);
 
     [LoggerMessage(Level = LogLevel.Warning, Message = "The memory kit's store was built with another embedding model. It was emptied, and everything is fed to it again.")]
     private static partial void LogStoreRenewed(ILogger logger);

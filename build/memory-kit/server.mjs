@@ -238,6 +238,8 @@ process.chdir(config.dataDir);
 const EMBED_TIMEOUT_MS = 60000;
 const EMBED_RETRIES = 1;
 const MAX_TEXT = 8000;
+/** Mem0's own bar for the likeness of a search result, used when the caller names none. */
+const DEFAULT_MIN_SIMILARITY = 0.1;
 // Two Mem0 scopes. Facts from add_turn live under "owner"; mirrored items (add_item) under "library".
 // While Mem0 extracts facts from a turn it shows the chat model the stored memories closest to the
 // turn, from the turn's scope only. News and imported strategies are other people's text, and a
@@ -301,6 +303,13 @@ let store = null;
 let matches = true;
 let ready = false;
 let initPromise = null;
+/**
+ * Why the last start of the store failed, as an error code: model_server while the embedding server
+ * does not answer, store or internal when the database or the native module failed (a Node of another
+ * major version, for one). Status shows it, so that the app need not take every failure for a server
+ * that is down.
+ */
+let notReadyCode = null;
 
 function readState() {
   const state = readJson(statePath);
@@ -428,7 +437,24 @@ async function initialize() {
 
 async function ensureReady() {
   if (ready) return;
-  if (!initPromise) initPromise = initialize().finally(() => { initPromise = null; });
+  if (!initPromise) {
+    initPromise = initialize()
+      .then(
+        () => {
+          notReadyCode = null;
+        },
+        (error) => {
+          const failure = classify(error);
+          // The probe's failure is logged where it happens; any other is logged here, once per code.
+          if (failure.code !== 'model_server' && failure.code !== notReadyCode) log('error', `The store could not be opened (${className(error)}).`);
+          notReadyCode = failure.code;
+          throw failure;
+        },
+      )
+      .finally(() => {
+        initPromise = null;
+      });
+  }
   await initPromise;
 }
 
@@ -508,6 +534,13 @@ function integer(args, name, min, max) {
   return value;
 }
 
+function fraction(args, name) {
+  const value = args[name];
+  if (value === undefined || value === null) return null;
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > 1) throw badInput(`The argument '${name}' must be a number from 0 to 1.`);
+  return value;
+}
+
 function bool(args, name, { optional = false } = {}) {
   const value = args[name];
   if (value === undefined || value === null) {
@@ -581,6 +614,8 @@ const tools = {
       chat: config.chatModel ? { model: config.chatModel } : null,
       store: store ? { model: store.model, dimension: store.dimension, matches } : null,
       count: ready ? rowCount() : null,
+      // Only while not ready: the code of the failure that keeps the store from opening.
+      ...(ready ? {} : { error: notReadyCode ?? 'internal' }),
     };
   },
 
@@ -645,6 +680,10 @@ const tools = {
     const limit = integer(args, 'limit', 1, 50);
     const kindList = kinds(args, 'kinds');
     const trustedOnly = bool(args, 'trusted_only', { optional: true }) === true;
+    // The lowest likeness in meaning (cosine) of a result, before keyword and entity boosts; Mem0's
+    // default of 0.1 lets nearly anything through. The app asks for its own bar when it recalls for a
+    // message, so that small talk recalls nothing.
+    const minSimilarity = fraction(args, 'min_similarity') ?? DEFAULT_MIN_SIMILARITY;
     await ensureReady();
     ensureMatches();
     // One search per scope. The filters are applied by the vector store before ranking, so asking a
@@ -660,7 +699,7 @@ const tools = {
     const lists = [];
     for (const filters of searches) {
       if (trustedOnly) filters.trusted = true;
-      lists.push((await memory.search(query, { topK: limit, filters })).results);
+      lists.push((await memory.search(query, { topK: limit, filters, threshold: minSimilarity })).results);
     }
     // Scores of two searches are not comparable (Mem0 halves them when a keyword matches), so the
     // lists are merged by rank: first places first. Within one place the higher score goes first;
@@ -805,6 +844,7 @@ const toolList = [
         limit: { type: 'integer', minimum: 1, maximum: 50 },
         kinds: { type: 'array', items: { type: 'string', enum: ALL_KINDS } },
         trusted_only: { type: 'boolean' },
+        min_similarity: { type: 'number', minimum: 0, maximum: 1 },
       },
       required: ['query', 'limit'],
     },

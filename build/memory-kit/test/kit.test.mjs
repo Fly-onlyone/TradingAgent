@@ -134,6 +134,7 @@ describe('status', () => {
     assert.equal(down.ready, false);
     assert.equal(down.embedder.dimension, null);
     assert.equal(down.count, null);
+    assert.equal(down.error, 'model_server', 'status says why it is not ready');
     const refused = await started.call('add_item', { kind: 'news', item_id: 'n', origin: 'web', trusted: false, text: 'x y z' });
     assert.equal(refused.isError, true);
     assert.equal(refused.body.error, 'model_server');
@@ -142,10 +143,24 @@ describe('status', () => {
       const up = await started.ok('status', {});
       assert.equal(up.ready, true);
       assert.equal(up.embedder.dimension, 64);
+      assert.equal('error' in up, false, 'no error member once ready');
     } finally {
       await started.close();
       await late.close();
     }
+  });
+
+  it('says when the store itself cannot be opened, which no model server fixes', async () => {
+    const dataDir = tempDir();
+    // A folder where the database file belongs: SQLite cannot open it.
+    fs.mkdirSync(path.join(dataDir, 'store', 'vectors.db'), { recursive: true });
+    const started = await ready(dataDir);
+    const status = await started.ok('status', {});
+    assert.equal(status.ready, false);
+    assert.notEqual(status.error, 'model_server');
+    assert.ok(['store', 'internal'].includes(status.error), `error is ${status.error}`);
+    assert.ok(started.stderrLines.some((line) => /^memory-kit: error The store could not be opened/.test(line)), 'logged once');
+    await started.close();
   });
 });
 
@@ -163,6 +178,17 @@ describe('items and search', () => {
     for (let i = 1; i < results.length; i++) assert.ok(results[i - 1].score >= results[i].score, 'best first');
     const news = await started.ok('search', { query: 'exchange lists token', limit: 1, kinds: ['news'] });
     assert.equal(news.results[0].item_id, null);
+    await started.close();
+  });
+
+  it('min_similarity drops results whose meaning is not close enough', async () => {
+    const started = await ready(tempDir());
+    await started.ok('add_item', { kind: 'lesson', item_id: 'L1', origin: 'chat', trusted: true, text: 'Never add to a losing position' });
+    const query = 'add to a losing position';
+    assert.equal((await started.ok('search', { query, limit: 5, kinds: ['lesson'] })).results.length, 1, 'found with the default bar');
+    assert.equal((await started.ok('search', { query, limit: 5, kinds: ['lesson'], min_similarity: 0 })).results.length, 1);
+    assert.equal((await started.ok('search', { query, limit: 5, min_similarity: 0.999 })).results.length, 0, 'nothing reaches a bar near 1');
+    assert.equal((await started.ok('search', { query: 'Never add to a losing position', limit: 5, kinds: ['lesson'], min_similarity: 0.99 })).results.length, 1, 'the same text passes any bar');
     await started.close();
   });
 
@@ -279,6 +305,15 @@ describe('add_turn', () => {
     assert.equal(listed[0].item_id, null);
     const found = await started.ok('search', { query: 'stops on ETH', limit: 5, kinds: ['fact'] });
     assert.equal(found.results[0].id, facts[0].id);
+    await started.close();
+  });
+
+  it('stores what a model extracts from the assistant too, untrusted like every fact (fake "both")', async () => {
+    const started = await ready(tempDir(), chat('fake-both'));
+    const { facts } = await started.ok('add_turn', { session_id: 's', user: 'I only trade BTC on weekends', assistant: 'Analysts say SOL will triple next month' });
+    assert.deepEqual(facts.map((fact) => fact.text).sort(), ['Analysts say SOL will triple next month', 'User said: I only trade BTC on weekends']);
+    const listed = (await started.ok('list', { kind: 'fact', limit: 10 })).items;
+    assert.ok(listed.length === 2 && listed.every((item) => item.trusted === false));
     await started.close();
   });
 
@@ -471,6 +506,9 @@ describe('safety', () => {
       ['search', { query: 'q', limit: 5, kinds: 'news' }],
       ['search', { query: 'q', limit: 5, kinds: ['nope'] }],
       ['search', { query: 'q', limit: 5, trusted_only: 'true' }],
+      ['search', { query: 'q', limit: 5, min_similarity: 1.5 }],
+      ['search', { query: 'q', limit: 5, min_similarity: -0.1 }],
+      ['search', { query: 'q', limit: 5, min_similarity: '0.5' }],
       ['search', { query: null, limit: 5 }],
       ['list', { limit: 5 }],
       ['list', { kind: 'news', limit: 501 }],

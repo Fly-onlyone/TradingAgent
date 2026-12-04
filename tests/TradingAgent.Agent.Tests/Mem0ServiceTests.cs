@@ -33,6 +33,8 @@ public sealed class Mem0ServiceTests : IAsyncDisposable
         _service = new Mem0Service(_launcher, _settings, _ledger, new AppInfo("1.2.3", IsDevelopmentBuild: true), TimeProvider.System, _log)
         {
             CallTimeout = TimeSpan.FromSeconds(2),
+            WriteTimeout = TimeSpan.FromSeconds(2),
+            ReadyPoll = TimeSpan.FromMilliseconds(50),
         };
     }
 
@@ -139,6 +141,60 @@ public sealed class Mem0ServiceTests : IAsyncDisposable
         Assert.Equal(2, _launcher.Launches.Count);
     }
 
+    /// <summary>The kit as built: up, but not ready while its embedding server is down at its start.</summary>
+    [Fact]
+    public async Task A_kit_that_waits_for_its_model_server_is_asked_again_not_started_again()
+    {
+        var answers = 0;
+        _launcher.Returns(new FakeMemoryKit().Tool("status", _ => Interlocked.Increment(ref answers) <= 2
+            ? FakeMemoryKit.Ok(
+                """{"ready":false,"version":"1.0.0","mem0":"3.3.1","embedder":{"model":"nomic-embed-text","dimension":null},"chat":null,"store":null,"count":null,"error":"model_server"}""")
+            : FakeMemoryKit.Ok(FakeMemoryKit.ReadyStatus)));
+        var texts = new List<string>();
+        _service.StatusChanged += (_, _) =>
+        {
+            lock (texts)
+            {
+                texts.Add(_service.StatusText);
+            }
+        };
+
+        await _service.StartAsync(Ct);
+        await WaitFor(() => _service.Status == ProviderStatus.Ready);
+
+        Assert.Single(_launcher.Launches);
+        Assert.Equal(3, answers);
+        lock (texts)
+        {
+            Assert.Equal([Mem0Service.StartingUp, Mem0Service.ModelServerDown, Mem0Service.ReadyWithoutChat], texts);
+        }
+    }
+
+    [Fact]
+    public async Task A_kit_whose_store_cannot_open_is_started_again()
+    {
+        _launcher.Returns(new FakeMemoryKit().Tool("status", _ => FakeMemoryKit.Ok(
+            """{"ready":false,"version":"1.0.0","mem0":"3.3.1","embedder":{"model":"nomic-embed-text","dimension":null},"chat":null,"store":null,"count":null,"error":"internal"}""")));
+
+        await _service.StartAsync(Ct);
+
+        await WaitFor(() => _launcher.Launches.Count == 2 && _service.Status == ProviderStatus.Ready);
+    }
+
+    [Fact]
+    public async Task A_kit_that_waits_for_its_model_server_is_started_anew_when_a_setting_changes()
+    {
+        _launcher.Returns(new FakeMemoryKit().Tool("status", _ => FakeMemoryKit.Ok(
+            """{"ready":false,"embedder":{"model":"nomic-embed-text","dimension":null},"store":null,"count":null}""")));
+        await _service.StartAsync(Ct);
+        await WaitFor(() => _service.StatusText == Mem0Service.ModelServerDown);
+
+        _settings.SetValue(SettingKeys.EmbeddingModel, "mxbai-embed-large");
+
+        await WaitFor(() => _launcher.Launches.Count == 2 && _service.Status == ProviderStatus.Ready);
+        Assert.Equal("mxbai-embed-large", _launcher.Launches[1].EmbedModel);
+    }
+
     [Fact]
     public async Task A_kit_that_dies_is_started_again()
     {
@@ -183,6 +239,8 @@ public sealed class Mem0ServiceTests : IAsyncDisposable
         _service.FeedingNeeded += (_, _) => Interlocked.Increment(ref raised);
 
         await StartReady();
+        // Raised right after the status turned to ready, on the supervisor's thread.
+        await WaitFor(() => Volatile.Read(ref raised) == 1);
 
         Assert.Equal(["status", "wipe"], kit.Tools);
         Assert.Equal("{}", kit.CallsOf("wipe")[0].GetRawText());
@@ -213,7 +271,9 @@ public sealed class Mem0ServiceTests : IAsyncDisposable
         var items = await _service.RecallAsync(new RecallRequest("what leverage do I use?", 6) { Budget = TimeSpan.FromSeconds(1) }, Ct);
 
         var asked = Assert.Single(kit.CallsOf("search"));
-        Assert.Equal("""{"query":"what leverage do I use?","limit":6,"trusted_only":true}""", asked.GetRawText());
+        // The bar of the built-in recall: Mem0's own bar of 0.1 would let small talk recall the closest notes.
+        Assert.Equal("""{"query":"what leverage do I use?","limit":6,"trusted_only":true,"min_similarity":0.6}""", asked.GetRawText());
+        Assert.Equal(BuiltInMemoryProvider.RecallMinimumSimilarity, asked.GetProperty("min_similarity").GetDouble());
         Assert.Equal(
             [
                 (KnowledgeKinds.Memory, "m1", true, "user"),
@@ -257,7 +317,7 @@ public sealed class Mem0ServiceTests : IAsyncDisposable
         var found = await _service.SearchAsync(new MemorySearchRequest("btc", 60) { Kinds = [KnowledgeKinds.News, KnowledgeKinds.Fact, "unknown"] }, Ct);
         var none = await _service.SearchAsync(new MemorySearchRequest("btc", 5) { Kinds = ["unknown"] }, Ct);
 
-        Assert.Equal("""{"query":"btc","limit":50,"kinds":["news","fact"],"trusted_only":false}""", Assert.Single(kit.CallsOf("search")).GetRawText());
+        Assert.Equal("""{"query":"btc","limit":50,"kinds":["news","fact"],"trusted_only":false,"min_similarity":0.25}""", Assert.Single(kit.CallsOf("search")).GetRawText());
         var item = Assert.Single(found);
         Assert.Equal((KnowledgeKinds.News, "n1", false), (item.Kind, item.Id, item.Trusted));
         Assert.Empty(none);
@@ -395,6 +455,48 @@ public sealed class Mem0ServiceTests : IAsyncDisposable
         Assert.Equal(["kit-4"], _ledger.Find(Name, KnowledgeKinds.Memory, "m2"));
         // Noted, not yet confirmed: the feeder confirms which text the ids stand for.
         Assert.Equal(string.Empty, Assert.Single(_ledger.List(Name, KnowledgeKinds.News)).Hash);
+    }
+
+    /// <summary>
+    /// The kit gives an embedding request 60 s and one retry. A write the app gave up on sooner would still
+    /// be stored, under ids the ledger never heard of.
+    /// </summary>
+    [Fact]
+    public async Task A_write_waits_for_a_slow_embedding_server_longer_than_a_read_does()
+    {
+        var launcher = new FakeMemoryKitLauncher();
+        var kit = new FakeMemoryKit();
+        kit.Tool("add_item", arguments =>
+        {
+            var id = kit.Server.RequestsOf("tools/call").Last().GetProperty("id").GetRawText();
+            var reply = $$"""{"jsonrpc":"2.0","id":{{id}},"result":{{FakeMemoryKit.Ok("""{"ids":["kit-1"]}""")}}}""";
+            _ = Task.Delay(700, CancellationToken.None).ContinueWith(_ => kit.Server.Push(reply), TaskScheduler.Default);
+            return null;
+        });
+        launcher.Returns(kit);
+        var service = new Mem0Service(launcher, _settings, _ledger, new AppInfo("1.2.3", IsDevelopmentBuild: true), TimeProvider.System, _log)
+        {
+            CallTimeout = TimeSpan.FromMilliseconds(200),
+            WriteTimeout = TimeSpan.FromSeconds(5),
+        };
+        try
+        {
+            await service.StartAsync(Ct);
+            var watch = Stopwatch.StartNew();
+            while (service.Status != ProviderStatus.Ready && watch.Elapsed < _patience)
+            {
+                await Task.Delay(20, Ct);
+            }
+
+            await service.FeedAsync(new KnowledgeItem(KnowledgeKinds.Memory, "m1", "The user never uses more than 2x leverage.", Trusted: true) { Origin = "user" }, Ct);
+
+            Assert.Equal(["kit-1"], _ledger.Find(Mem0Service.ProviderName, KnowledgeKinds.Memory, "m1"));
+        }
+        finally
+        {
+            using var deadline = new CancellationTokenSource(_patience);
+            await service.StopAsync(deadline.Token);
+        }
     }
 
     [Fact]

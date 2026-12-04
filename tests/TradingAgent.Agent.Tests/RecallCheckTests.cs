@@ -119,6 +119,18 @@ internal sealed class TodayRetriever(KnowledgeIndex index, EmbedderResolver embe
     }
 }
 
+/// <summary>
+/// The search behind the agent's tools when the memory kit runs: the built-in search with what the kit
+/// finds merged in (<see cref="MergedSearch"/>), every kind, no facts.
+/// </summary>
+internal sealed class MergedRetriever(MergedSearch search) : IRecallRetriever
+{
+    public string Name => "Merged";
+
+    public async Task<IReadOnlyList<string>> SearchAsync(string query, CancellationToken cancellationToken) =>
+        [.. (await search.SearchAsync(KnowledgeIndex.Kinds, query, RecallCheckTests.ResultLimit, withFacts: false, cancellationToken)).Select(item => item.Id)];
+}
+
 /// <summary>What one retriever scored over all questions in one mode.</summary>
 internal sealed record RecallScore(string Mode, string Retriever, double HitRateAt5, double MeanReciprocalRank, double MillisecondsPerQuery, IReadOnlyList<string> Missed);
 
@@ -169,6 +181,9 @@ internal sealed class RecallScenario : IDisposable
     /// <summary>How many items got a vector. Zero in the words-only mode.</summary>
     public int Embedded { get; private set; }
 
+    /// <summary>The database and repositories behind the scenario, for a provider that mirrors them.</summary>
+    public KnowledgeHarness Harness => _harness;
+
     /// <summary>The key of the item with this id.</summary>
     public string KeyOf(string id) => _ids.First(pair => pair.Value == id).Key;
 
@@ -178,8 +193,15 @@ internal sealed class RecallScenario : IDisposable
     public static Task<RecallScenario> StubAsync(CancellationToken cancellationToken) =>
         CreateAsync("stub vectors", new MeaningStubHandler(), "http://meaning-stub.invalid/v1", "meaning-stub", cancellationToken);
 
-    public static Task<RecallScenario> LiveAsync(string baseUrl, string model, CancellationToken cancellationToken) =>
-        CreateAsync($"live {model}", new HttpClientHandler(), baseUrl, model, cancellationToken);
+    /// <param name="baseUrl">The embedding server.</param>
+    /// <param name="model">Its model.</param>
+    /// <param name="cancellationToken">Ends the indexing.</param>
+    /// <param name="cacheRequests">
+    /// True to answer a request the app made before from a cache, so that the retrievers share one
+    /// embedding per question and the embedding server is asked less.
+    /// </param>
+    public static Task<RecallScenario> LiveAsync(string baseUrl, string model, CancellationToken cancellationToken, bool cacheRequests = false) =>
+        CreateAsync($"live {model}", cacheRequests ? new CachingHandler(new HttpClientHandler()) : new HttpClientHandler(), baseUrl, model, cancellationToken);
 
     public bool IsAnswer(string id, RecallQuestion question) => question.Answers.Any(key => _ids.TryGetValue(key, out var answer) && answer == id);
 
@@ -247,6 +269,42 @@ internal sealed class RecallScenario : IDisposable
                 default:
                     throw new InvalidOperationException($"Unknown kind {item.Kind}.");
             }
+        }
+    }
+
+    /// <summary>Answers a request whose body it saw before with the answer it got then.</summary>
+    private sealed class CachingHandler(HttpMessageHandler inner) : DelegatingHandler(inner)
+    {
+        private readonly Dictionary<string, (byte[] Body, string Type)> _answers = new(StringComparer.Ordinal);
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var key = request.Content is null ? string.Empty : await request.Content.ReadAsStringAsync(cancellationToken);
+            (byte[] Body, string Type) answer;
+            bool known;
+            lock (_answers)
+            {
+                known = _answers.TryGetValue(key, out answer);
+            }
+
+            if (!known)
+            {
+                using var response = await base.SendAsync(request, cancellationToken);
+                if (!response.IsSuccessStatusCode)
+                {
+                    return new HttpResponseMessage(response.StatusCode) { Content = new StringContent("{}") };
+                }
+
+                answer = (await response.Content.ReadAsByteArrayAsync(cancellationToken), response.Content.Headers.ContentType?.MediaType ?? "application/json");
+                lock (_answers)
+                {
+                    _answers[key] = answer;
+                }
+            }
+
+            var content = new ByteArrayContent(answer.Body);
+            content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue(answer.Type);
+            return new HttpResponseMessage(System.Net.HttpStatusCode.OK) { Content = content };
         }
     }
 
@@ -343,11 +401,18 @@ internal sealed class MeaningStubHandler : HttpMessageHandler
 /// tables go to the test output.
 /// </summary>
 /// <remarks>
+/// <para>
 /// The live mode needs an OpenAI-compatible embedding server. Set <c>TRADINGAGENT_LIVE_EMBEDDINGS=1</c>,
 /// and optionally <c>TRADINGAGENT_EMBEDDING_URL</c> (default: Ollama, <c>http://localhost:11434/v1</c>) and
 /// <c>TRADINGAGENT_EMBEDDING_MODEL</c> (default <c>nomic-embed-text</c>).
+/// </para>
+/// <para>
+/// The three-way check also runs the memory kit, with <c>TRADINGAGENT_LIVE_TESTS=1</c>; see
+/// <see cref="LiveKitEnvironment"/> for what it needs and for its default embedding server.
+/// </para>
 /// </remarks>
-public sealed class RecallCheckTests(ITestOutputHelper output)
+[Collection(LiveKitGroup.Name)]
+public sealed class RecallCheckTests(ITestOutputHelper output, LiveKitEnvironment environment)
 {
     /// <summary>How many results are asked for. Hit rate at 5 looks at the first five of them.</summary>
     internal const int ResultLimit = 10;
@@ -419,6 +484,72 @@ public sealed class RecallCheckTests(ITestOutputHelper output)
 
         Assert.Equal(RecallCorpus.Items.Count, scenario.Embedded);
         Assert.True(scores.BuiltIn.HitRateAt5 > 0, "The live search found nothing.");
+    }
+
+    /// <summary>
+    /// The search before the upgrade, the built-in search, and the built-in search merged with the memory
+    /// kit, over the corpus mirrored into the real kit, on the real embedding server. Prints the table;
+    /// asserts only that each found something.
+    /// </summary>
+    /// <remarks>
+    /// The app's vector of each question is asked of the server once, before the retrievers run, and taken
+    /// from a cache by all three: that spares the server (it is someone's own) and keeps the comparison
+    /// fair. So "ms/query" leaves the app's query embedding out; its time is printed on its own. The
+    /// kit's own query embedding is not cached and is part of Merged's time.
+    /// </remarks>
+    [Fact]
+    public async Task Live_three_way_check_with_the_memory_kit_prints_its_scores()
+    {
+        LiveKitEnvironment.SkipUnlessLive();
+        var cancellation = TestContext.Current.CancellationToken;
+        var real = await environment.RealEmbeddingsAsync();
+        var requests = real.Requests;
+        using var scenario = await RecallScenario.LiveAsync(real.Url, LiveKitEnvironment.EmbeddingModel, cancellation, cacheRequests: true);
+        Assert.Equal(RecallCorpus.Items.Count, scenario.Embedded);
+        var embedder = scenario.Embedders.Resolve()!;
+        var embedding = Stopwatch.StartNew();
+        foreach (var question in RecallCorpus.Questions)
+        {
+            await embedder.EmbedAsync([question.Text], cancellation);
+        }
+
+        var embedMs = embedding.Elapsed.TotalMilliseconds / RecallCorpus.Questions.Count;
+        await using var kit = new LiveKitHarness(real.Url, LiveKitEnvironment.EmbeddingModel, knowledge: scenario.Harness);
+        var started = await kit.StartAsync();
+
+        var fed = Stopwatch.StartNew();
+        var before = real.Requests;
+        var progress = await kit.Feeder.RunOnceAsync(cancellation);
+        fed.Stop();
+        var feedRequests = real.Requests - before;
+        Assert.Equal(RecallCorpus.Items.Count, progress.Kinds.Sum(kind => kind.Mirrored));
+        var merged = new MergedRetriever(new MergedSearch(scenario.Search, scenario.Harness.Index, kit.Manager));
+
+        var scores = new List<RecallScore>();
+        foreach (var retriever in new[] { scenario.Today, scenario.BuiltIn, merged })
+        {
+            scores.Add(await ScoreAsync(scenario, retriever));
+        }
+
+        output.WriteLine($"Three-way recall check, {scenario.Mode}, {RecallCorpus.Items.Count} items, {RecallCorpus.Questions.Count} questions");
+        output.WriteLine($"{"retriever",-10}{"hit@5",8}{"MRR",8}{"ms/query",10}");
+        foreach (var score in scores)
+        {
+            output.WriteLine($"{score.Retriever,-10}{score.HitRateAt5,8:F3}{score.MeanReciprocalRank,8:F3}{score.MillisecondsPerQuery,10:F2}");
+        }
+
+        output.WriteLine($"The app's query embedding, not in ms/query: {embedMs:F2} ms per question.");
+        foreach (var score in scores)
+        {
+            foreach (var missed in score.Missed)
+            {
+                output.WriteLine($"  {score.Retriever} missed in the first five: {missed}");
+            }
+        }
+
+        output.WriteLine($"Kit start to ready: {started.TotalMilliseconds:F0} ms. First feeding: {RecallCorpus.Items.Count} items in {fed.Elapsed.TotalSeconds:F2} s, {feedRequests} embedding requests.");
+        output.WriteLine($"Embedding requests by this check: {real.Requests - requests}; by this test run so far: {real.Requests}.");
+        Assert.All(scores, score => Assert.True(score.HitRateAt5 > 0, $"{score.Retriever} found nothing."));
     }
 
     private async Task<(RecallScore Today, RecallScore BuiltIn)> ScoreBothAsync(RecallScenario scenario)

@@ -6,6 +6,8 @@
 //                              DIM is the number at the end of the model name ("fake-embed-64").
 //   POST /v1/chat/completions  a canned reply chosen by the model name, "fake-<mode>[-<ms>]":
 //                                ok       one fact per "user:" line of the new messages
+//                                both     like ok, plus one fact per "assistant:" line, word for
+//                                         word: what a model that misattributes would extract
 //                                same     always the same single fact
 //                                garbage  text that is not JSON
 //                                500      HTTP 500
@@ -39,12 +41,15 @@ export function embed(text, dim) {
   return Array.from(vector, (x) => x / norm);
 }
 
-function extract(userPrompt) {
+function extract(userPrompt, withAssistant = false) {
   const section = /## New Messages\n([\s\S]*?)\n\n## /.exec(userPrompt || '');
   const lines = section ? section[1].split('\n') : [];
-  return lines
-    .filter((line) => line.startsWith('user: '))
-    .map((line, i) => ({ id: String(i), text: `User said: ${line.slice(6)}`, attributed_to: 'user' }));
+  const facts = [];
+  for (const line of lines) {
+    if (line.startsWith('user: ')) facts.push({ text: `User said: ${line.slice(6)}`, attributed_to: 'user' });
+    else if (withAssistant && line.startsWith('assistant: ')) facts.push({ text: line.slice(11), attributed_to: 'assistant' });
+  }
+  return facts.map((fact, i) => ({ id: String(i), ...fact }));
 }
 
 function completion(model, content) {
@@ -114,7 +119,7 @@ export function startFakeOpenAI({ port = 0 } = {}) {
         if (mode === 'same') {
           return later(() => finish(200, completion(body.model, JSON.stringify({ memory: [{ id: '0', text: SAME_FACT, attributed_to: 'user' }] }))), Number(ms || 0));
         }
-        const content = JSON.stringify({ memory: extract(user && user.content) });
+        const content = JSON.stringify({ memory: extract(user && user.content, mode === 'both') });
         const delay = mode === 'slow' ? Number(ms || 5000) : Number(ms || 0);
         return later(() => {
           if (!res.destroyed) finish(200, completion(body.model, content));

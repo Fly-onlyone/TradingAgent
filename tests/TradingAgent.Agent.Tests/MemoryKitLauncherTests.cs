@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Microsoft.Extensions.Logging;
 using TradingAgent.Agent.Mcp;
 using TradingAgent.Agent.Memory.Mem0;
@@ -286,6 +287,52 @@ public sealed class MemoryKitLauncherTests
         Assert.Null(reason);
         Assert.Equal(new MemoryKitLaunchOptions("http://localhost:11434/v1", "nomic-embed-text", "http://localhost:11434/v1", "qwen3:8b"), options);
         Assert.True(options!.HasChat);
+    }
+
+    [Fact]
+    public void A_model_name_the_kit_would_refuse_is_said_and_never_started_with()
+    {
+        var settings = new FakeSettings();
+        settings.SetValue(SettingKeys.EmbeddingProvider, "ollama");
+        settings.SetValue(SettingKeys.EmbeddingModel, new string('m', MemoryKitConfiguration.MaxModelName));
+        Assert.NotNull(MemoryKitConfiguration.Read(settings, out _));
+
+        settings.SetValue(SettingKeys.EmbeddingModel, new string('m', MemoryKitConfiguration.MaxModelName + 1));
+        Assert.Null(MemoryKitConfiguration.Read(settings, out var embedReason));
+
+        settings.SetValue(SettingKeys.EmbeddingModel, "nomic-embed-text");
+        settings.SetValue(SettingKeys.MemoryProviderChatUrl, "http://localhost:11434/v1");
+        settings.SetValue(SettingKeys.MemoryProviderChatModel, new string('q', MemoryKitConfiguration.MaxModelName + 1));
+        Assert.Null(MemoryKitConfiguration.Read(settings, out var chatReason));
+
+        Assert.Equal((Mem0Service.ModelNameTooLong, Mem0Service.ModelNameTooLong), (embedReason, chatReason));
+    }
+
+    /// <summary>The kit closes its databases when its input closes; ended by force it loses the write under way.</summary>
+    [Fact]
+    public async Task A_graceful_transport_lets_the_server_end_by_itself_when_its_input_closes()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), "Uses sort.exe, a program that reads its input to the end and exits.");
+
+        var graceful = await ExitCodeAfterDisposeAsync(TimeSpan.FromSeconds(5));
+        var forced = await ExitCodeAfterDisposeAsync(default);
+
+        Assert.Equal(0, graceful);
+        Assert.NotEqual(0, forced);
+    }
+
+    private static async Task<int> ExitCodeAfterDisposeAsync(TimeSpan gracefulExit)
+    {
+        var process = Process.Start(ProcessTransport.CreateStartInfo("sort.exe", []))!;
+        using var watcher = Process.GetProcessById(process.Id);
+        // Opens a handle of its own, so that the exit code can be read after the transport let go of the process.
+        _ = watcher.Handle;
+        var transport = new ProcessTransport(process, _ => { }, gracefulExit);
+        Assert.Equal(process.Id, transport.ProcessId);
+
+        await transport.DisposeAsync();
+        await watcher.WaitForExitAsync(TestContext.Current.CancellationToken);
+        return watcher.ExitCode;
     }
 
     private sealed class NoJob : TradingAgent.Core.Shell.IChildProcessJob

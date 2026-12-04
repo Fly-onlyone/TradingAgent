@@ -41,7 +41,9 @@ public sealed class MemoryKitUnavailableException : Exception
 /// </para>
 /// <para>
 /// A development build also takes <c>build\memory-kit\server.mjs</c> of the source tree, found by going
-/// up from the app's folder, with <c>node</c> from the PATH, once <c>npm ci</c> was run there.
+/// up from the app's folder, with <c>node</c> from the PATH, once <c>setup-dev.ps1</c> was run there.
+/// That Node must be the major version the native module was installed for (22): another one loads
+/// the kit, which then reports a store that cannot be opened.
 /// </para>
 /// <para>
 /// Never <c>npx</c> and never a download: that would run code fetched at the moment the app starts,
@@ -56,7 +58,7 @@ public static class MemoryKitCommandResolver
 
     /// <summary>Said when a development build finds no kit.</summary>
     public const string DevelopmentKitMissing =
-        "The memory kit was not found. Run npm ci in build/memory-kit and make sure node is on the PATH.";
+        "The memory kit was not found. Run build/memory-kit/setup-dev.ps1 with Node 22 on the PATH.";
 
     /// <param name="appDirectory">The folder of the app's executable.</param>
     /// <param name="isDevelopmentBuild">True for a Debug build, which may use the source tree's kit.</param>
@@ -157,6 +159,15 @@ public sealed partial class MemoryKitLauncher(
     /// <summary>The most characters of one logged line of the kit.</summary>
     public const int MaxLoggedLine = 300;
 
+    /// <summary>How long a stop waits for the kit to end by itself before it is ended by force.</summary>
+    /// <remarks>
+    /// When its input closes, the kit lets calls under way finish, closes its databases and exits. Ended
+    /// by force in the middle of a write, SQLite rolls the write back at the next start, so nothing breaks,
+    /// but the write is lost. Without a call under way the kit is gone at once; this wait fits within the
+    /// five seconds the app gives its background services when it closes.
+    /// </remarks>
+    public static readonly TimeSpan GracefulExit = TimeSpan.FromSeconds(3);
+
     public Task<IMcpTransport> LaunchAsync(MemoryKitLaunchOptions options, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(options);
@@ -197,7 +208,7 @@ public sealed partial class MemoryKitLauncher(
         }
 
         LogStarted(logger, command.Source, options.HasChat, process.Id);
-        IMcpTransport transport = new ProcessTransport(process, line => LogKitLine(logger, line));
+        IMcpTransport transport = new ProcessTransport(process, line => LogKitLine(logger, line), GracefulExit);
         return Task.FromResult(transport);
     }
 
