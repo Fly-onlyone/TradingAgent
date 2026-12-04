@@ -19,9 +19,18 @@ public sealed record FoundItem(string Kind, string Id, string Title, string Text
 /// </summary>
 /// <remarks>
 /// <para>
-/// <b>By rank, not by score.</b> The provider's scores and the app's are made differently, and the
-/// provider's are not even comparable between two of its own searches. So the two lists are interleaved,
-/// the app's first: its best, the provider's best, its second, and so on.
+/// <b>The app's order stands.</b> The provider's scores and the app's are made differently, and the
+/// provider's are not even comparable between two of its own searches, so nothing is sorted by score.
+/// The app's results keep their order. Facts, which only the provider knows, are interleaved with them by
+/// rank: the app's best, the best fact, the app's second, and so on. One of the app's own items that only
+/// the provider found comes after all of those, while there is room.
+/// </para>
+/// <para>
+/// The provider embeds the app's items with the same model the app's search uses, so for them it can
+/// only reorder what the app found, never know better. Interleaving them pushed the app's own order
+/// down: measured with a real embedding model over the recall check, the app alone found the answer in
+/// its first five 95.5 % of the time with a mean reciprocal rank of 0.824; interleaved, 95.5 % and
+/// 0.787. With the app's order kept, merged and alone score the same: 95.5 % and 0.824.
 /// </para>
 /// <para>
 /// A provider hit for one of the app's own items is shown as the app holds that item now, read from the
@@ -66,19 +75,37 @@ public sealed class MergedSearch(KnowledgeSearch search, KnowledgeIndex index, M
         return Merge(own, Resolve(provided, own, asked), limit);
     }
 
-    /// <summary>The two lists interleaved, the first first, each item once, at most <paramref name="limit"/>.</summary>
+    /// <summary>
+    /// The app's results in their order with the provider's facts interleaved by rank, the app's first;
+    /// then the app's items that only the provider found, in its order. Each item once, at most
+    /// <paramref name="limit"/>.
+    /// </summary>
     internal static List<FoundItem> Merge(IReadOnlyList<FoundItem> own, IReadOnlyList<FoundItem> provided, int limit)
     {
         var merged = new List<FoundItem>();
         var seen = new HashSet<(string Kind, string Id)>();
-        for (var position = 0; merged.Count < limit && (position < own.Count || position < provided.Count); position++)
+        var facts = provided.Where(item => item.Kind == KnowledgeKinds.Fact).ToList();
+        for (var position = 0; merged.Count < limit && (position < own.Count || position < facts.Count); position++)
         {
-            foreach (var list in (IReadOnlyList<FoundItem>[])[own, provided])
+            foreach (var list in (IReadOnlyList<FoundItem>[])[own, facts])
             {
                 if (position < list.Count && merged.Count < limit && seen.Add((list[position].Kind, list[position].Id)))
                 {
                     merged.Add(list[position]);
                 }
+            }
+        }
+
+        foreach (var item in provided.Where(item => item.Kind != KnowledgeKinds.Fact))
+        {
+            if (merged.Count >= limit)
+            {
+                break;
+            }
+
+            if (seen.Add((item.Kind, item.Id)))
+            {
+                merged.Add(item);
             }
         }
 

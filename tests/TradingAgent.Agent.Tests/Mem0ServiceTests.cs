@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Text.Json;
+using TradingAgent.Agent.Mcp;
 using TradingAgent.Agent.Memory;
 using TradingAgent.Agent.Memory.Mem0;
 using TradingAgent.Core;
@@ -588,6 +589,136 @@ public sealed class Mem0ServiceTests : IAsyncDisposable
 
     private static string? Text(JsonElement element, string name) => element.GetProperty(name).GetString();
 
+    /// <summary>What a restore of a backup made before backups held the kit leads to: the kit's folder was moved aside.</summary>
+    [Fact]
+    public async Task A_kit_with_no_store_has_the_ledger_forgotten_before_it_is_ready_and_must_be_fed_everything()
+    {
+        _ledger.Record(Mem0Service.ProviderName, KnowledgeKinds.Memory, "m1", ["kit-1"]);
+        var kit = new FakeMemoryKit().Tool("status", _ => FakeMemoryKit.Ok("""{"ready":true,"store":null,"count":0}"""));
+        _launcher.Returns(kit);
+        bool? forgottenWhenReady = null;
+        _service.StatusChanged += (_, _) =>
+        {
+            if (_service.Status == ProviderStatus.Ready)
+            {
+                forgottenWhenReady ??= _ledger.Find(Mem0Service.ProviderName, KnowledgeKinds.Memory, "m1").Count == 0;
+            }
+        };
+
+        await StartReady();
+
+        Assert.True(forgottenWhenReady);
+        Assert.True(_service.NeedsFeeding);
+        Assert.Equal(["status"], kit.Tools);
+    }
+
+    [Fact]
+    public async Task A_pause_stops_the_kit_holds_it_down_and_lets_it_start_again_after_the_last_pause()
+    {
+        var first = new FakeMemoryKit();
+        _launcher.Returns(first);
+        await StartReady();
+
+        var pause = await _service.PauseAsync(_patience, Ct);
+
+        Assert.True(first.Server.Disposed);
+        Assert.Equal((ProviderStatus.Stopped, Mem0Service.PausedForBackup, true), (_service.Status, _service.StatusText, _service.Availability.Available));
+        Assert.Empty(await _service.RecallAsync(new RecallRequest("what do I trade?", 6), Ct));
+        // A setting that changes meanwhile starts nothing.
+        _settings.SetValue(SettingKeys.EmbeddingModel, "mxbai-embed-large");
+        var second = await _service.PauseAsync(_patience, Ct);
+        await pause.DisposeAsync();
+        await pause.DisposeAsync();
+        await Task.Delay(200, Ct);
+        Assert.Single(_launcher.Launches);
+        Assert.Equal(Mem0Service.PausedForBackup, _service.StatusText);
+
+        await second.DisposeAsync();
+
+        await WaitFor(() => _launcher.Launches.Count == 2 && _service.Status == ProviderStatus.Ready);
+        Assert.Equal("mxbai-embed-large", _launcher.Launches[1].EmbedModel);
+    }
+
+    [Fact]
+    public async Task A_pause_asked_before_the_start_is_had_at_once_and_the_start_waits_for_it()
+    {
+        var pause = await _service.PauseAsync(_patience, Ct);
+
+        await _service.StartAsync(Ct);
+        await WaitFor(() => _service.StatusText == Mem0Service.PausedForBackup);
+        Assert.Empty(_launcher.Launches);
+        await pause.DisposeAsync();
+
+        await WaitFor(() => _service.Status == ProviderStatus.Ready);
+    }
+
+    [Fact]
+    public async Task A_pause_not_had_in_time_throws_and_holds_nothing()
+    {
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var launcher = new GatedLauncher(gate.Task, _launcher);
+        var service = new Mem0Service(launcher, _settings, _ledger, new AppInfo("1.2.3", IsDevelopmentBuild: true), TimeProvider.System, _log)
+        {
+            CallTimeout = TimeSpan.FromSeconds(2),
+            WriteTimeout = TimeSpan.FromSeconds(2),
+            ReadyPoll = TimeSpan.FromMilliseconds(50),
+        };
+        try
+        {
+            await service.StartAsync(Ct);
+            // The supervisor is inside a start that does not end: it cannot get between two kits.
+            await launcher.Entered.Task.WaitAsync(_patience, Ct);
+
+            await Assert.ThrowsAsync<TimeoutException>(() => service.PauseAsync(TimeSpan.FromMilliseconds(200), Ct));
+
+            gate.SetResult();
+            var watch = Stopwatch.StartNew();
+            while (service.Status != ProviderStatus.Ready && watch.Elapsed < _patience)
+            {
+                await Task.Delay(50, Ct);
+            }
+
+            Assert.Equal(ProviderStatus.Ready, service.Status);
+        }
+        finally
+        {
+            using var deadline = new CancellationTokenSource(_patience);
+            await service.StopAsync(deadline.Token);
+        }
+    }
+
+    [Fact]
+    public async Task Facts_are_forgotten_at_once_when_all_memories_are_deleted_while_the_kit_is_ready()
+    {
+        var kit = new FakeMemoryKit();
+        _launcher.Returns(kit);
+        await StartReady();
+
+        // What the Admin page's deletion of the memories saves.
+        _settings.SetValue(SettingKeys.MemoryProviderForgetFacts, true);
+
+        await WaitFor(() => !_settings.GetValue(SettingKeys.MemoryProviderForgetFacts));
+        Assert.Equal(["""{"kind":"fact"}"""], kit.CallsOf("wipe").Select(call => call.GetRawText()));
+    }
+
+    [Fact]
+    public async Task Facts_asked_to_be_forgotten_while_the_kit_could_not_are_forgotten_when_it_is_next_ready()
+    {
+        // Saved while the service was off: the setting is in the database when it starts.
+        _settings.SetQuietly(SettingKeys.MemoryProviderForgetFacts, true);
+        var failing = new FakeMemoryKit().Tool("wipe", _ => FakeMemoryKit.Error("internal"));
+        var next = new FakeMemoryKit();
+        _launcher.Returns(failing).Returns(next);
+
+        await StartReady();
+        await WaitFor(() => failing.CallsOf("wipe").Count == 1);
+        Assert.True(_settings.GetValue(SettingKeys.MemoryProviderForgetFacts));
+        failing.Server.Close();
+
+        await WaitFor(() => !_settings.GetValue(SettingKeys.MemoryProviderForgetFacts));
+        Assert.Equal(["""{"kind":"fact"}"""], next.CallsOf("wipe").Select(call => call.GetRawText()));
+    }
+
     private void WithChat(bool quietly = true)
     {
         if (quietly)
@@ -638,6 +769,19 @@ public sealed class Mem0ServiceTests : IAsyncDisposable
         finally
         {
             _service.StatusChanged -= Check;
+        }
+    }
+
+    /// <summary>A launcher whose first start waits for a gate the test opens; it says when a start was entered.</summary>
+    private sealed class GatedLauncher(Task gate, IMemoryKitLauncher inner) : IMemoryKitLauncher
+    {
+        public TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public async Task<IMcpTransport> LaunchAsync(MemoryKitLaunchOptions options, CancellationToken cancellationToken)
+        {
+            Entered.TrySetResult();
+            await gate.WaitAsync(cancellationToken);
+            return await inner.LaunchAsync(options, cancellationToken);
         }
     }
 }

@@ -1,8 +1,10 @@
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using TradingAgent.Core;
 using TradingAgent.Core.Agent;
 using TradingAgent.Core.Memory;
+using TradingAgent.Core.Settings;
 using TradingAgent.Data.Admin;
 using TradingAgent.Data.Agent;
 using TradingAgent.Data.Knowledge;
@@ -86,6 +88,7 @@ public sealed class AdminStoreTests : IDisposable
     private readonly ManualTimeProvider _time = new(new DateTimeOffset(2026, 11, 23, 12, 0, 0, TimeSpan.Zero));
     private readonly AppPaths _paths;
     private readonly Database _database;
+    private readonly SqliteSettingsStore _settings;
     private readonly AdminStore _admin;
 
     public AdminStoreTests()
@@ -94,8 +97,11 @@ public sealed class AdminStoreTests : IDisposable
         _paths.EnsureCreated();
         _database = new Database(_paths.DatabaseFile);
         _database.Initialize();
-        _admin = new AdminStore(_database, _paths, _time);
+        _settings = new SqliteSettingsStore(_database, _time, NullLogger<SqliteSettingsStore>.Instance);
+        _admin = new AdminStore(_database, _paths, _time, _settings);
     }
+
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
     public void Dispose()
     {
@@ -146,11 +152,11 @@ public sealed class AdminStoreTests : IDisposable
     }
 
     [Fact]
-    public void A_backup_is_restored_at_the_next_start_and_the_replaced_database_is_kept()
+    public async Task A_backup_is_restored_at_the_next_start_and_the_replaced_database_is_kept()
     {
         var memories = new MemoryRepository(_database, _time);
         memories.Add("general", "In the backup.", MemoryOrigin.User);
-        var backup = _admin.BackUp();
+        var backup = await _admin.BackUpAsync(Ct);
         memories.Add("general", "After the backup.", MemoryOrigin.User);
         Assert.Equal(backup.Path, Assert.Single(_admin.Backups()).Path);
         Assert.Null(_admin.PendingRestore);
@@ -174,10 +180,10 @@ public sealed class AdminStoreTests : IDisposable
     }
 
     [Fact]
-    public void Only_a_backup_of_this_app_is_restored_or_deleted()
+    public async Task Only_a_backup_of_this_app_is_restored_or_deleted()
     {
-        var outside = Path.Combine(_root, "elsewhere.db");
-        File.Copy(_admin.BackUp().Path, outside);
+        var outside = Path.Combine(_root, "elsewhere.zip");
+        File.Copy((await _admin.BackUpAsync(Ct)).Path, outside);
         Directory.CreateDirectory(_paths.BackupDirectory);
         var notSqlite = Path.Combine(_paths.BackupDirectory, "notes.db");
         File.WriteAllText(notSqlite, "This is not a database.");
@@ -197,12 +203,12 @@ public sealed class AdminStoreTests : IDisposable
     }
 
     [Fact]
-    public void A_restore_can_be_called_off_and_deleting_the_backup_calls_it_off_too()
+    public async Task A_restore_can_be_called_off_and_deleting_the_backup_calls_it_off_too()
     {
         _time.Now += TimeSpan.FromSeconds(1);
-        var first = _admin.BackUp();
+        var first = await _admin.BackUpAsync(Ct);
         _time.Now += TimeSpan.FromSeconds(1);
-        var second = _admin.BackUp();
+        var second = await _admin.BackUpAsync(Ct);
 
         _admin.RequestRestore(first.Path);
         _admin.CancelRestore();
@@ -245,6 +251,19 @@ public sealed class AdminStoreTests : IDisposable
         // removes the memory from the provider by the ids in the row.
         Assert.Equal(["kit-1"], ledger.Find("mem0", KnowledgeKinds.Memory, memory.Id));
         Assert.Contains(_admin.Tables(), table => table.Name == "memory_provider_items" && table.Rows == 1);
+    }
+
+    [Fact]
+    public void Deleting_all_memories_asks_the_memory_service_to_forget_its_facts_and_other_kinds_do_not()
+    {
+        Assert.Equal(0, _admin.Delete("news"));
+        Assert.False(_settings.GetValue(SettingKeys.MemoryProviderForgetFacts));
+
+        // Asked even when there was nothing to delete: the facts the service extracted are not rows here.
+        Assert.Equal(0, _admin.Delete("memories"));
+
+        // Kept in the database, so that a service that is off now does it when it is next ready.
+        Assert.True(new SqliteSettingsStore(_database, _time, NullLogger<SqliteSettingsStore>.Instance).GetValue(SettingKeys.MemoryProviderForgetFacts));
     }
 
     [Fact]

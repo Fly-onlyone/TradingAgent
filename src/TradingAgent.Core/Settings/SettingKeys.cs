@@ -118,6 +118,13 @@ public static class SettingKeys
     /// <summary>The model of that server. Both this and the address are needed for extraction.</summary>
     public static readonly SettingKey<string> MemoryProviderChatModel = new("memory.provider_chat_model", string.Empty, Json.String);
 
+    /// <summary>
+    /// True from the moment the user deleted all memories on the Admin page until the memory service
+    /// removed the facts it extracted from chats. Kept in the database, so that a service that is off or
+    /// down at that moment removes them when it is next ready, also after a restart.
+    /// </summary>
+    public static readonly SettingKey<bool> MemoryProviderForgetFacts = new("memory.provider_forget_facts", false, Json.Boolean);
+
     // Strategy auto-discovery
     public static readonly SettingKey<bool> AutoDiscoverEnabled = new("auto_discover.enabled", false, Json.Boolean);
     public static readonly SettingKey<int> AutoDiscoverIntervalHours = new("auto_discover.interval_hours", 6, Json.Int32);

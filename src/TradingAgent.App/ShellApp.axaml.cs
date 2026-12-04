@@ -346,6 +346,8 @@ public sealed partial class ShellApp : Application
             provider.GetRequiredService<TimeProvider>(),
             provider.GetRequiredService<ILogger<Mem0Service>>()));
         services.AddSingleton<IChatFactExtraction>(provider => provider.GetRequiredService<Mem0Service>());
+        // A backup stops the kit while it copies its files.
+        services.AddSingleton<IMemoryServicePause>(provider => provider.GetRequiredService<Mem0Service>());
         services.AddSingleton(provider => new MemoryManager(
             provider.GetRequiredService<BuiltInMemoryProvider>(),
             provider.GetRequiredService<ILogger<MemoryManager>>(),
@@ -374,7 +376,12 @@ public sealed partial class ShellApp : Application
             provider.GetRequiredService<TimeProvider>(),
             provider.GetRequiredService<ILogger<NewsCrawler>>()));
         services.AddSingleton<TradeRepository>();
-        services.AddSingleton<AdminStore>();
+        services.AddSingleton(provider => new AdminStore(
+            provider.GetRequiredService<Database>(),
+            paths,
+            provider.GetRequiredService<TimeProvider>(),
+            provider.GetRequiredService<ISettingsStore>(),
+            provider.GetRequiredService<IMemoryServicePause>()));
         services.AddSingleton<IEmailSender, SmtpEmailSender>();
         services.AddSingleton<ITool, AnalyzeMarketTool>();
         services.AddSingleton<ITool, GetTradeHistoryTool>();

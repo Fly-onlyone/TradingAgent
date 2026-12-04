@@ -26,16 +26,21 @@ public sealed class MergedSearchTests : IDisposable
     public void Dispose() => _harness.Dispose();
 
     [Fact]
-    public void The_lists_are_interleaved_by_rank_the_apps_first_and_each_item_once()
+    public void The_apps_order_stands_facts_are_interleaved_and_its_items_only_the_provider_found_come_last()
     {
         FoundItem[] own = [Found("m1"), Found("m2"), Found("m3")];
-        FoundItem[] provided = [Found("m2"), Found("f1", KnowledgeKinds.Fact), Found("m4"), Found("f2", KnowledgeKinds.Fact)];
+        FoundItem[] provided = [Found("m2"), Found("m4"), Found("f1", KnowledgeKinds.Fact), Found("m5"), Found("f2", KnowledgeKinds.Fact)];
 
-        var merged = MergedSearch.Merge(own, provided, limit: 6);
+        var merged = MergedSearch.Merge(own, provided, limit: 10);
 
-        Assert.Equal(["m1", "m2", "f1", "m3", "m4", "f2"], merged.Select(item => item.Id));
-        Assert.Equal(["m1", "m2", "f1"], MergedSearch.Merge(own, provided, limit: 3).Select(item => item.Id));
+        Assert.Equal(["m1", "f1", "m2", "f2", "m3", "m4", "m5"], merged.Select(item => item.Id));
+        // The provider's first hit was one of the app's items: it does not move the app's best down.
+        Assert.Equal(["m1", "f1", "m2", "f2", "m3", "m4"], MergedSearch.Merge(own, provided, limit: 6).Select(item => item.Id));
+        Assert.Equal(["m1", "f1", "m2"], MergedSearch.Merge(own, provided, limit: 3).Select(item => item.Id));
         Assert.Equal(["m1", "m2", "m3"], MergedSearch.Merge(own, [], limit: 6).Select(item => item.Id));
+        // Without facts the app's list is never interleaved, only added to.
+        Assert.Equal(["m1", "m2", "m3", "m4"], MergedSearch.Merge(own, [Found("m4"), Found("m1")], limit: 6).Select(item => item.Id));
+        Assert.Equal(["f1", "f2", "m4", "m5"], MergedSearch.Merge([], provided[1..], limit: 6).Select(item => item.Id));
     }
 
     [Fact]
@@ -62,12 +67,12 @@ public sealed class MergedSearchTests : IDisposable
 
         using var result = JsonDocument.Parse(outcome.Content);
         var memories = result.RootElement.GetProperty("memories").EnumerateArray().ToList();
-        Assert.Equal([typed.Id, "f1", other.Id, "f2"], memories.Select(memory => memory.GetProperty("id").GetString()));
+        Assert.Equal([typed.Id, "f1", "f2", other.Id], memories.Select(memory => memory.GetProperty("id").GetString()));
         Assert.Equal("The user never uses more than 2x leverage.", memories[0].GetProperty("content").GetString());
         Assert.Equal(("fact", "provider", false), (memories[1].GetProperty("kind").GetString(), memories[1].GetProperty("origin").GetString(), memories[1].TryGetProperty("outside_text", out _)));
         // An app memory only the provider found is shown as the app holds it, with the app's origin.
-        Assert.Equal(("general", "The user checks funding rates before a margined trade.", "task"), (memories[2].GetProperty("category").GetString(), memories[2].GetProperty("content").GetString(), memories[2].GetProperty("origin").GetString()));
-        Assert.True(memories[3].GetProperty("outside_text").GetBoolean());
+        Assert.Equal(("general", "The user checks funding rates before a margined trade.", "task"), (memories[3].GetProperty("category").GetString(), memories[3].GetProperty("content").GetString(), memories[3].GetProperty("origin").GetString()));
+        Assert.True(memories[2].GetProperty("outside_text").GetBoolean());
         var asked = Assert.Single(_outside.Searches);
         Assert.Equal(("leverage", 10), (asked.Query, asked.Limit));
         Assert.Equal([KnowledgeKinds.Memory, KnowledgeKinds.Fact], asked.Kinds);
@@ -99,7 +104,8 @@ public sealed class MergedSearchTests : IDisposable
         var strategy = Assert.Single(first.RootElement.GetProperty("results").EnumerateArray());
         Assert.Equal(("strategy", "Range breakout", "import", true), (strategy.GetProperty("kind").GetString(), strategy.GetProperty("title").GetString(), strategy.GetProperty("origin").GetString(), strategy.GetProperty("outside_text").GetBoolean()));
         using var second = JsonDocument.Parse(everywhere.Content);
-        Assert.Equal(["strategy", "fact"], second.RootElement.GetProperty("results").EnumerateArray().Select(item => item.GetProperty("kind").GetString()));
+        // A fact is interleaved with what the app found (nothing here); the app's item only the provider found comes after it.
+        Assert.Equal(["fact", "strategy"], second.RootElement.GetProperty("results").EnumerateArray().Select(item => item.GetProperty("kind").GetString()));
         Assert.Contains("local memory service", tool.Definition.Description, StringComparison.Ordinal);
     }
 

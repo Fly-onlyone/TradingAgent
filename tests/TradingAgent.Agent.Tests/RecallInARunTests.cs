@@ -127,16 +127,25 @@ public sealed class RecallInARunTests : IDisposable
         Remember();
         _harness.Settings.SetValue(SettingKeys.EmbeddingProvider, EmbedderResolver.Ollama);
         await _harness.Indexer.RunOnceAsync(Ct);
-        _harness.Embedding.Delay = TimeSpan.FromMinutes(1);
+        // It never answers. The budgets run on the test's clock, which moves only when the test says so:
+        // how busy the computer is cannot decide whether words had their time.
+        _harness.Embedding.Delay = Timeout.InfiniteTimeSpan;
+        _harness.Clock.ManualTimers = true;
+        var log = new RecordingLogger<MemoryManager>();
+        var runner = Runner(new MemoryManager(_harness.Provider, log) { Time = _harness.Clock });
         var session = _harness.Sessions.Create();
 
-        var started = Stopwatch.GetTimestamp();
-        var result = await _harness.Runner.RunAsync(session.Id, Question, Ct);
+        var running = runner.RunAsync(session.Id, Question, Ct);
+        await _harness.Embedding.Waiting.Task.WaitAsync(TimeSpan.FromSeconds(30), Ct);
+        // The real budget is a second and a half, of which the embedding gets half. That half is over;
+        // the budget itself never ends in this test.
+        _harness.Clock.Advance(MemoryManager.DefaultRecallBudget / 2);
+        var result = await running.WaitAsync(TimeSpan.FromSeconds(30), Ct);
 
-        // The real budget: a second and a half, of which the embedding gets half.
-        Assert.True(Stopwatch.GetElapsedTime(started) < TimeSpan.FromSeconds(20), "The run waited for the embedding provider.");
+        // The run ended while the provider still had not answered, and recall was not cut off by its budget.
         Assert.Equal(MessageStatus.Complete, result.Reply!.Status);
         Assert.Equal(Block, _seen!.Recalled);
+        Assert.Empty(log.Lines);
     }
 
     [Fact]

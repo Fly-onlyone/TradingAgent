@@ -62,6 +62,7 @@ public sealed class MemoryKitLauncherTests
             file => file == script || file == node,
             folder => folder == Path.Combine(_app, "memory-kit", "node_modules"),
             _ => "/usr/bin/node",
+            _ => "v22.11.0",
             out var reason);
 
         Assert.Equal(new MemoryKitCommand(node, script, "bundled"), command);
@@ -78,6 +79,7 @@ public sealed class MemoryKitLauncherTests
             file => file == script,
             _ => true,
             _ => "/usr/bin/node",
+            _ => "v22.11.0",
             out var reason);
 
         Assert.Null(command);
@@ -94,6 +96,7 @@ public sealed class MemoryKitLauncherTests
             file => file == Path.Combine(kit, "server.mjs"),
             folder => folder == Path.Combine(kit, "node_modules"),
             name => name == _node ? "/tools/" + name : null,
+            _ => "v22.11.0",
             out var reason);
 
         Assert.Equal(new MemoryKitCommand("/tools/" + _node, Path.Combine(kit, "server.mjs"), "development"), command);
@@ -110,6 +113,7 @@ public sealed class MemoryKitLauncherTests
             file => file == Path.Combine(kit, "server.mjs"),
             _ => false,
             name => "/tools/" + name,
+            _ => "v22.11.0",
             out var reason);
 
         Assert.Null(command);
@@ -131,11 +135,74 @@ public sealed class MemoryKitLauncherTests
                 asked.Add(name);
                 return name.StartsWith("npx", StringComparison.Ordinal) ? "/tools/" + name : null;
             },
+            _ => "v22.11.0",
             out var reason);
 
         Assert.Null(command);
         Assert.Equal(MemoryKitCommandResolver.DevelopmentKitMissing, reason);
         Assert.Equal([_node], asked);
+    }
+
+    [Fact]
+    public void A_development_build_prefers_the_pinned_node_of_the_source_tree_and_asks_nothing_of_the_path()
+    {
+        var kit = Path.Combine(_repo, "build", "memory-kit");
+        var local = OperatingSystem.IsWindows() ? Path.Combine(kit, ".node", "node.exe") : Path.Combine(kit, ".node", "bin", "node");
+        var asked = new List<string>();
+        var command = MemoryKitCommandResolver.Resolve(
+            _app,
+            isDevelopmentBuild: true,
+            file => file == Path.Combine(kit, "server.mjs") || file == local,
+            folder => folder == Path.Combine(kit, "node_modules"),
+            name =>
+            {
+                asked.Add(name);
+                return "/tools/" + name;
+            },
+            node =>
+            {
+                asked.Add(node);
+                return "v25.3.0";
+            },
+            out var reason);
+
+        Assert.Equal(new MemoryKitCommand(local, Path.Combine(kit, "server.mjs"), "development"), command);
+        Assert.Null(reason);
+        Assert.Empty(asked);
+    }
+
+    [Theory]
+    [InlineData("v22.11.0", true)]
+    [InlineData("v22.0.0", true)]
+    [InlineData("v25.3.0", false)]
+    [InlineData("v2.2.0", false)]
+    [InlineData("v220.1.0", false)]
+    [InlineData("", false)]
+    [InlineData(null, false)]
+    [InlineData("22.11.0", false)]
+    public void Without_a_node_of_its_own_a_development_build_uses_the_path_node_only_when_it_is_node_22(string? version, bool used)
+    {
+        var kit = Path.Combine(_repo, "build", "memory-kit");
+        var command = MemoryKitCommandResolver.Resolve(
+            _app,
+            isDevelopmentBuild: true,
+            file => file == Path.Combine(kit, "server.mjs"),
+            folder => folder == Path.Combine(kit, "node_modules"),
+            name => "/tools/" + name,
+            node => node == "/tools/" + _node ? version : throw new InvalidOperationException(node),
+            out var reason);
+
+        if (used)
+        {
+            Assert.Equal(new MemoryKitCommand("/tools/" + _node, Path.Combine(kit, "server.mjs"), "development"), command);
+            Assert.Null(reason);
+        }
+        else
+        {
+            Assert.Null(command);
+            Assert.Equal(MemoryKitCommandResolver.DevelopmentNodeMismatch, reason);
+            Assert.Contains("setup-dev.ps1", reason, StringComparison.Ordinal);
+        }
     }
 
     [Fact]

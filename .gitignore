@@ -57,3 +57,5 @@ publish/
 .sentry-native/
 # Packages of the memory kit, installed in place for a Debug run (build/memory-kit/bundle.ps1)
 build/memory-kit/node_modules/
+# The pinned Node a Debug run of the memory kit uses (build/memory-kit/setup-dev.ps1)
+build/memory-kit/.node/

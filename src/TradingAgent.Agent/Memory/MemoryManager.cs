@@ -95,6 +95,13 @@ public sealed partial class MemoryManager
     /// <summary>How long <see cref="SearchOutsideAsync"/> waits. Tests set a shorter time.</summary>
     public TimeSpan SearchBudget { get; init; } = DefaultSearchBudget;
 
+    /// <summary>The clock the budgets are measured on.</summary>
+    /// <remarks>
+    /// A test gives one whose timers it moves itself, so that "the budget is over" does not depend on
+    /// how busy the computer is. Give the search of the built-in provider the same clock.
+    /// </remarks>
+    public TimeProvider Time { get; init; } = TimeProvider.System;
+
     public IMemoryProvider BuiltIn => _builtIn;
 
     /// <summary>The outside provider, when one was added.</summary>
@@ -195,7 +202,7 @@ public sealed partial class MemoryManager
         var all = Task.WhenAll(calls);
         try
         {
-            await all.WaitAsync(RecallBudget, cancellationToken).ConfigureAwait(false);
+            await all.WaitAsync(RecallBudget, Time, cancellationToken).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -265,7 +272,7 @@ public sealed partial class MemoryManager
         var call = Task.Run(() => outside.SearchAsync(request, stopToken), CancellationToken.None);
         try
         {
-            return await call.WaitAsync(SearchBudget, cancellationToken).ConfigureAwait(false) ?? [];
+            return await call.WaitAsync(SearchBudget, Time, cancellationToken).ConfigureAwait(false) ?? [];
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {

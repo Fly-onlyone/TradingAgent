@@ -152,6 +152,8 @@ internal sealed class KnowledgeHarness : IDisposable
 
 internal sealed class TestClock(DateTimeOffset now) : TimeProvider
 {
+    private readonly List<ManualTimer> _timers = [];
+
     public DateTimeOffset Now { get; set; } = now;
 
     /// <summary>The time zone of the computer. A test of a time of day sets one, so that it does not depend on where it runs.</summary>
@@ -159,7 +161,98 @@ internal sealed class TestClock(DateTimeOffset now) : TimeProvider
 
     public override TimeZoneInfo LocalTimeZone => Zone;
 
+    /// <summary>
+    /// True: a timer made on this clock from now on fires only when <see cref="Advance"/> moves the clock
+    /// past its time. False (the default): timers run on real time, as before.
+    /// </summary>
+    /// <remarks>For a test of a time limit that must not depend on how busy the computer is.</remarks>
+    public bool ManualTimers { get; set; }
+
     public override DateTimeOffset GetUtcNow() => Now;
+
+    public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+    {
+        if (!ManualTimers)
+        {
+            return base.CreateTimer(callback, state, dueTime, period);
+        }
+
+        var timer = new ManualTimer(this, callback, state);
+        timer.Change(dueTime, period);
+        return timer;
+    }
+
+    /// <summary>Moves the clock and fires, on this thread, every manual timer whose time came.</summary>
+    public void Advance(TimeSpan by)
+    {
+        List<ManualTimer> due;
+        lock (_timers)
+        {
+            Now += by;
+            due = [.. _timers.Where(timer => timer.DueAt <= Now)];
+            foreach (var timer in due)
+            {
+                timer.Rearm();
+            }
+        }
+
+        foreach (var timer in due)
+        {
+            timer.Fire();
+        }
+    }
+
+    private sealed class ManualTimer(TestClock clock, TimerCallback callback, object? state) : ITimer
+    {
+        private TimeSpan _period = Timeout.InfiniteTimeSpan;
+
+        public DateTimeOffset DueAt { get; private set; } = DateTimeOffset.MaxValue;
+
+        public bool Change(TimeSpan dueTime, TimeSpan period)
+        {
+            lock (clock._timers)
+            {
+                _period = period;
+                DueAt = dueTime == Timeout.InfiniteTimeSpan ? DateTimeOffset.MaxValue : clock.Now + dueTime;
+                if (!clock._timers.Contains(this))
+                {
+                    clock._timers.Add(this);
+                }
+            }
+
+            return true;
+        }
+
+        /// <summary>Called under the lock: the next time of a periodic timer, or none.</summary>
+        public void Rearm()
+        {
+            if (_period == Timeout.InfiniteTimeSpan || _period <= TimeSpan.Zero)
+            {
+                clock._timers.Remove(this);
+                DueAt = DateTimeOffset.MaxValue;
+            }
+            else
+            {
+                DueAt += _period;
+            }
+        }
+
+        public void Fire() => callback(state);
+
+        public void Dispose()
+        {
+            lock (clock._timers)
+            {
+                clock._timers.Remove(this);
+            }
+        }
+
+        public ValueTask DisposeAsync()
+        {
+            Dispose();
+            return ValueTask.CompletedTask;
+        }
+    }
 }
 
 internal sealed class MemorySecrets : ISecretStore
@@ -188,16 +281,20 @@ internal sealed class EmbeddingStub : HttpMessageHandler
     /// <summary>The vector of a text, for a test that needs more than two directions. It need not be of length one.</summary>
     public Func<string, float[]>? Vector { get; set; }
 
-    /// <summary>How long the server takes to answer. For a test of what does not wait for it.</summary>
+    /// <summary>How long the server takes to answer; <see cref="Timeout.InfiniteTimeSpan"/> for never. For a test of what does not wait for it.</summary>
     public TimeSpan Delay { get; set; }
+
+    /// <summary>Completed when a request starts to wait out <see cref="Delay"/>.</summary>
+    public TaskCompletionSource Waiting { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
     {
         using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(cancellationToken));
         var texts = body.RootElement.GetProperty("input").EnumerateArray().Select(item => item.GetString()!).ToList();
         Requests.Add((request.RequestUri!, request.Headers.Authorization?.ToString(), body.RootElement.GetProperty("model").GetString()!, texts.Count));
-        if (Delay > TimeSpan.Zero)
+        if (Delay != TimeSpan.Zero)
         {
+            Waiting.TrySetResult();
             await Task.Delay(Delay, cancellationToken);
         }
 

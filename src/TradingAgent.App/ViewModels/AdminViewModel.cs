@@ -3,6 +3,7 @@ using System.Globalization;
 using Avalonia.Threading;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
+using TradingAgent.Agent.Memory;
 using TradingAgent.Data;
 using TradingAgent.Data.Admin;
 
@@ -51,12 +52,18 @@ internal sealed partial class AdminViewModel : PageViewModel
 
     private readonly AdminStore _admin;
     private readonly Database _database;
+    private readonly ProviderFeeder? _feeder;
     private readonly Action<Action> _post;
 
-    public AdminViewModel(AdminStore admin, Database database, Action<Action>? post = null)
+    /// <param name="admin">What the page does.</param>
+    /// <param name="database">Described at the top of the page.</param>
+    /// <param name="feeder">Woken after a deletion, so that the memory service lets go of what was deleted now, not at its next round.</param>
+    /// <param name="post">Runs an action on the UI thread. Tests pass <c>action => action()</c>.</param>
+    public AdminViewModel(AdminStore admin, Database database, ProviderFeeder? feeder = null, Action<Action>? post = null)
     {
         _admin = admin;
         _database = database;
+        _feeder = feeder;
         _post = post ?? (action => Dispatcher.UIThread.Post(action));
         Reload();
     }
@@ -146,12 +153,20 @@ internal sealed partial class AdminViewModel : PageViewModel
     public async Task BackUpAsync()
     {
         BackupStatus = "Writing the backup…";
-        var backup = await Task.Run(_admin.BackUp).ConfigureAwait(false);
-        _post(() =>
+        try
         {
-            LoadBackups();
-            BackupStatus = $"Written: {backup.Name}";
-        });
+            var backup = await Task.Run(() => _admin.BackUpAsync(CancellationToken.None)).ConfigureAwait(false);
+            _post(() =>
+            {
+                LoadBackups();
+                BackupStatus = $"Written: {backup.Name}";
+            });
+        }
+        catch (BackupException ex)
+        {
+            // The sentence says why and what to do; nothing was written.
+            _post(() => BackupStatus = ex.Message);
+        }
     }
 
     /// <summary>First step of a restore: shows what it means and changes nothing.</summary>
@@ -207,6 +222,7 @@ internal sealed partial class AdminViewModel : PageViewModel
         if (SelectedCategory is { } category)
         {
             var removed = _admin.Delete(category.Key);
+            _feeder?.Wake();
             DataStatus = $"Deleted {removed} rows of: {category.Label}.";
             LoadData();
             LoadDatabase();

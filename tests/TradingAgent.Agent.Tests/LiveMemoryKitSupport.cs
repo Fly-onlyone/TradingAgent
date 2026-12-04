@@ -31,8 +31,8 @@ namespace TradingAgent.Agent.Tests;
 /// <para>
 /// Nothing starts before a test asks for it, so a run without <c>TRADINGAGENT_LIVE_TESTS=1</c> starts no
 /// process at all. The kit is the one in <c>build/memory-kit</c>, found the way a Debug build of the app
-/// finds it, and run with the <c>node</c> on the PATH, which must be Node 22 (the native module of the kit
-/// is installed for it by <c>setup-dev.ps1</c>).
+/// finds it, and run with the Node a Debug build would use (<see cref="MemoryKitCommandResolver"/>): the
+/// pinned Node that <c>setup-dev.ps1</c> puts in <c>build/memory-kit/.node</c>, so the PATH need not change.
 /// </para>
 /// <para>
 /// The embedding server is the one named by <c>TRADINGAGENT_EMBEDDING_URL</c> and
@@ -78,24 +78,21 @@ public sealed class LiveKitEnvironment : IAsyncDisposable
     }
 
     public static void SkipUnlessLive() =>
-        Assert.SkipUnless(IsOn, "Set TRADINGAGENT_LIVE_TESTS=1 to run the real memory kit (Node 22 on the PATH, build/memory-kit/setup-dev.ps1 run once).");
+        Assert.SkipUnless(IsOn, "Set TRADINGAGENT_LIVE_TESTS=1 to run the real memory kit (build/memory-kit/setup-dev.ps1 run once).");
 
-    /// <summary>The <c>node</c> on the PATH, after a check that it is Node 22 and that the kit is installed.</summary>
+    /// <summary>The Node a Debug build of the app runs the kit with, after a check that the kit is installed.</summary>
     public static string Node()
     {
-        var node = AtkCommandResolver.FindOnPath(OperatingSystem.IsWindows() ? "node.exe" : "node")
-            ?? throw new InvalidOperationException("No node on the PATH. Put Node 22 first on the PATH.");
-        var start = ProcessTransport.CreateStartInfo(node, ["--version"]);
-        using var process = Process.Start(start)!;
-        var version = process.StandardOutput.ReadToEnd().Trim();
-        process.WaitForExit();
-        Assert.True(
-            version.StartsWith("v22.", StringComparison.Ordinal),
-            $"The memory kit's native module is installed for Node 22, and the node on the PATH is {version}. Put Node 22 first on the PATH.");
-        Assert.True(
-            Directory.Exists(Path.Combine(KitFolder, "node_modules")),
-            "The memory kit is not installed: run build/memory-kit/setup-dev.ps1 with Node 22 on the PATH.");
-        return node;
+        var command = MemoryKitCommandResolver.Resolve(
+            AppContext.BaseDirectory,
+            isDevelopmentBuild: true,
+            File.Exists,
+            Directory.Exists,
+            AtkCommandResolver.FindOnPath,
+            MemoryKitCommandResolver.NodeVersion,
+            out var reason);
+        Assert.True(command is not null, reason);
+        return command.NodePath;
     }
 
     /// <summary>The real embedding server, behind the counting proxy.</summary>

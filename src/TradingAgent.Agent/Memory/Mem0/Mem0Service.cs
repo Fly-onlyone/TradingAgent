@@ -38,7 +38,7 @@ namespace TradingAgent.Agent.Memory.Mem0;
 /// with a sentence fit to show.
 /// </para>
 /// </remarks>
-public sealed partial class Mem0Service : IBackgroundService, IMemoryProvider, IChatFactExtraction, IProviderFeeding
+public sealed partial class Mem0Service : IBackgroundService, IMemoryProvider, IChatFactExtraction, IProviderFeeding, IMemoryServicePause
 {
     public const string ProviderName = "mem0";
 
@@ -65,6 +65,8 @@ public sealed partial class Mem0Service : IBackgroundService, IMemoryProvider, I
     public const string ReadyWithoutChat = "The memory service is ready without a chat model: facts are not extracted from chats.";
 
     public const string StoppedUnexpectedly = "The memory service stopped unexpectedly. It is started again in a moment.";
+
+    public const string PausedForBackup = "The memory service is paused while a backup is made.";
 
     /// <summary>The longest text the kit takes in one argument.</summary>
     public const int MaxTextCharacters = 8000;
@@ -118,6 +120,15 @@ public sealed partial class Mem0Service : IBackgroundService, IMemoryProvider, I
     private volatile State _state = new(ProviderStatus.Stopped, MemoryAvailability.Missing(SwitchedOff), SwitchedOff, false);
     private volatile Wanted? _running;
     private volatile bool _needsFeeding;
+
+    /// <summary>Pauses under way (<see cref="PauseAsync"/>). Guarded by <see cref="_sync"/>.</summary>
+    private int _holds;
+
+    /// <summary>Completed once the kit is down and held. Guarded by <see cref="_sync"/>; new after the last pause ended.</summary>
+    private TaskCompletionSource _held = NewSignal();
+
+    /// <summary>1 while the facts are being removed (<see cref="ForgetFactsIfAskedAsync"/>).</summary>
+    private int _forgetting;
 
     /// <param name="launcher">Starts the kit.</param>
     /// <param name="settings">Tells whether the kit is wanted and how it is started, and when that changes.</param>
@@ -234,7 +245,59 @@ public sealed partial class Mem0Service : IBackgroundService, IMemoryProvider, I
             // The app will not wait longer; the job object ends the process when the app exits.
         }
 
+        lock (_sync)
+        {
+            if (_holds > 0 && _supervisor.IsCompleted)
+            {
+                // No supervisor, so no kit: a pause that waits has what it asked for.
+                _held.TrySetResult();
+            }
+        }
+
         stopping.Dispose();
+    }
+
+    /// <summary>Stops the kit for a backup of its files, and keeps it stopped until the handle is disposed.</summary>
+    /// <exception cref="TimeoutException">The kit did not stop within <paramref name="limit"/>; nothing is held.</exception>
+    /// <remarks>
+    /// <para>
+    /// The supervisor ends the kit as the app's exit does: its input closes, a call under way gets
+    /// <see cref="MemoryKitLauncher.GracefulExit"/> to finish, then the kit is ended by force. The pause
+    /// is had once the process is gone. While it lasts the supervisor starts nothing, whatever a setting
+    /// says; recall and search answer empty and the feeder waits, as for a kit that is down.
+    /// </para>
+    /// <para>
+    /// The kit has no call that closes its files, so stopping it is the one way to be sure it writes
+    /// nothing while they are copied.
+    /// </para>
+    /// </remarks>
+    public async Task<IAsyncDisposable> PauseAsync(TimeSpan limit, CancellationToken cancellationToken)
+    {
+        Task held;
+        lock (_sync)
+        {
+            _holds++;
+            if (_stopping is null && _supervisor.IsCompleted)
+            {
+                // Not started, or stopped: nothing runs, and a start now holds at once.
+                _held.TrySetResult();
+            }
+
+            held = _held.Task;
+        }
+
+        var hold = new Hold(this);
+        Reload();
+        try
+        {
+            await held.WaitAsync(limit, _time, cancellationToken).ConfigureAwait(false);
+            return hold;
+        }
+        catch (Exception ex) when (ex is TimeoutException or OperationCanceledException)
+        {
+            await hold.DisposeAsync().ConfigureAwait(false);
+            throw;
+        }
     }
 
     /// <summary>Starts the kit again with the settings as they are now.</summary>
@@ -785,8 +848,93 @@ public sealed partial class Mem0Service : IBackgroundService, IMemoryProvider, I
         }
     }
 
+    /// <summary>Ends one pause; after the last one the supervisor starts the kit again.</summary>
+    private void Release()
+    {
+        lock (_sync)
+        {
+            if (--_holds == 0)
+            {
+                _held = NewSignal();
+            }
+        }
+
+        Reload();
+    }
+
+    /// <summary>True while a pause is asked for; then it also tells the pauses that the kit is down.</summary>
+    /// <remarks>Called by the supervisor only between two kits, when no process of it runs.</remarks>
+    private bool HoldIfAsked()
+    {
+        lock (_sync)
+        {
+            if (_holds == 0)
+            {
+                return false;
+            }
+
+            _held.TrySetResult();
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// Removes the facts the kit extracted from chats, when <see cref="SettingKeys.MemoryProviderForgetFacts"/>
+    /// asks for it and the kit is ready, then clears the setting. Otherwise it stays, and this runs again
+    /// when the kit is next ready.
+    /// </summary>
+    private async Task ForgetFactsIfAskedAsync(CancellationToken cancellationToken)
+    {
+        if (!_settings.GetValue(SettingKeys.MemoryProviderForgetFacts) || Interlocked.Exchange(ref _forgetting, 1) == 1)
+        {
+            return;
+        }
+
+        try
+        {
+            if (_state.Status != ProviderStatus.Ready)
+            {
+                return;
+            }
+
+            await WipeAsync(KnowledgeKinds.Fact, cancellationToken).ConfigureAwait(false);
+            _settings.SetValue(SettingKeys.MemoryProviderForgetFacts, false);
+            LogFactsForgotten(_logger);
+        }
+        catch (MemoryKitException ex)
+        {
+            LogCallFailed(_logger, "forgetting facts", ex.Code);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // Stopping; the setting stays for the next start.
+        }
+        finally
+        {
+            Volatile.Write(ref _forgetting, 0);
+        }
+    }
+
     private void OnSettingChanged(object? sender, SettingChangedEventArgs e)
     {
+        if (e.Key == SettingKeys.MemoryProviderForgetFacts.Name)
+        {
+            CancellationToken token;
+            lock (_sync)
+            {
+                if (_stopping is null)
+                {
+                    return;
+                }
+
+                token = _stopping.Token;
+            }
+
+            // Not on the thread that saved the setting: that is the Admin page's deletion.
+            _ = Task.Run(() => ForgetFactsIfAskedAsync(token), CancellationToken.None);
+            return;
+        }
+
         // Only a change that gives another start restarts: saving the same address again does not.
         if (_watched.Contains(e.Key) && Read() != _running)
         {
@@ -819,6 +967,18 @@ public sealed partial class Mem0Service : IBackgroundService, IMemoryProvider, I
                 restart = Volatile.Read(ref _restart);
             }
 
+            if (HoldIfAsked())
+            {
+                SetState(ProviderStatus.Stopped, MemoryAvailability.Usable, PausedForBackup, hasChat: false);
+                await WaitAsync(restart.Task, Timeout.InfiniteTimeSpan, stopping).ConfigureAwait(false);
+                if (restart.Task.IsCompleted)
+                {
+                    Interlocked.CompareExchange(ref _restart, NewSignal(), restart);
+                }
+
+                continue;
+            }
+
             var wanted = Read();
             _running = wanted;
             try
@@ -849,6 +1009,9 @@ public sealed partial class Mem0Service : IBackgroundService, IMemoryProvider, I
                             {
                                 FeedingNeeded?.Invoke(this, EventArgs.Empty);
                             }
+
+                            // All memories were deleted while the kit was off or down: their facts go now.
+                            _ = Task.Run(() => ForgetFactsIfAskedAsync(stopping), CancellationToken.None);
 
                             var ended = await Task.WhenAny(client.Closed, restart.Task, Task.Delay(Timeout.InfiniteTimeSpan, stopping)).ConfigureAwait(false);
                             if (ended == client.Closed && !stopping.IsCancellationRequested)
@@ -1070,6 +1233,9 @@ public sealed partial class Mem0Service : IBackgroundService, IMemoryProvider, I
     [LoggerMessage(Level = LogLevel.Warning, Message = "The memory kit's store was built with another embedding model. It was emptied, and everything is fed to it again.")]
     private static partial void LogStoreRenewed(ILogger logger);
 
+    [LoggerMessage(Level = LogLevel.Information, Message = "The memory kit removed the facts it extracted from chats, as asked when all memories were deleted.")]
+    private static partial void LogFactsForgotten(ILogger logger);
+
     /// <param name="Enabled">True when <c>memory.provider</c> is <c>mem0</c>.</param>
     /// <param name="Options">What the kit is started with; null when it cannot be.</param>
     /// <param name="Reason">Why it cannot be, for the user.</param>
@@ -1080,4 +1246,20 @@ public sealed partial class Mem0Service : IBackgroundService, IMemoryProvider, I
     /// <param name="Text">The sentence for the user.</param>
     /// <param name="HasChat">True when the running kit extracts facts from chats.</param>
     private sealed record State(ProviderStatus Status, MemoryAvailability Availability, string Text, bool HasChat);
+
+    /// <summary>One pause; disposing it more than once ends it once.</summary>
+    private sealed class Hold(Mem0Service service) : IAsyncDisposable
+    {
+        private int _released;
+
+        public ValueTask DisposeAsync()
+        {
+            if (Interlocked.Exchange(ref _released, 1) == 0)
+            {
+                service.Release();
+            }
+
+            return ValueTask.CompletedTask;
+        }
+    }
 }

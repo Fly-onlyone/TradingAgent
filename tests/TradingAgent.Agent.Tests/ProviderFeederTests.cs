@@ -440,7 +440,7 @@ public sealed class ProviderFeederTests : IDisposable
         await _feeder.RunOnceAsync(Ct);
         var paths = new AppPaths(Path.Combine(Path.GetTempPath(), "trading-agent-tests", Guid.NewGuid().ToString("N")), isDevelopmentBuild: false);
 
-        Assert.Equal(3, new AdminStore(_harness.Database, paths, _harness.Clock).Delete("news"));
+        Assert.Equal(3, new AdminStore(_harness.Database, paths, _harness.Clock, _harness.Settings).Delete("news"));
         // The ledger is not one of the kind's tables: its rows are how the feeder learns what to remove.
         Assert.Equal(3, _ledger.List(Kit, KnowledgeKinds.News).Count);
         await _feeder.RunOnceAsync(Ct);

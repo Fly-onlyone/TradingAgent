@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Globalization;
 using Microsoft.Extensions.Logging;
 using TradingAgent.Agent.Atk;
 using TradingAgent.Agent.Mcp;
@@ -41,9 +42,10 @@ public sealed class MemoryKitUnavailableException : Exception
 /// </para>
 /// <para>
 /// A development build also takes <c>build\memory-kit\server.mjs</c> of the source tree, found by going
-/// up from the app's folder, with <c>node</c> from the PATH, once <c>setup-dev.ps1</c> was run there.
-/// That Node must be the major version the native module was installed for (22): another one loads
-/// the kit, which then reports a store that cannot be opened.
+/// up from the app's folder, once <c>setup-dev.ps1</c> was run there. It runs it with the Node that
+/// script puts in <c>build\memory-kit\.node</c>, the version the installer ships; without that folder,
+/// with <c>node</c> from the PATH, and only when that is Node 22. The native module is installed for
+/// one major version: another Node loads the kit, which then reports a store that cannot be opened.
 /// </para>
 /// <para>
 /// Never <c>npx</c> and never a download: that would run code fetched at the moment the app starts,
@@ -56,15 +58,29 @@ public static class MemoryKitCommandResolver
 
     public const string ScriptName = "server.mjs";
 
+    /// <summary>The folder of the source tree's kit that <c>setup-dev.ps1</c> puts the pinned Node in.</summary>
+    public const string LocalNodeFolder = ".node";
+
+    /// <summary>The major version of Node the kit's native module is pinned for (<c>build/trade-kit/node-version.txt</c>).</summary>
+    public const int NodeMajor = 22;
+
     /// <summary>Said when a development build finds no kit.</summary>
     public const string DevelopmentKitMissing =
-        "The memory kit was not found. Run build/memory-kit/setup-dev.ps1 with Node 22 on the PATH.";
+        "The memory kit was not found. Run build/memory-kit/setup-dev.ps1 to install it.";
+
+    /// <summary>Said when a development build has the kit, no Node of its own, and another Node than 22 on the PATH.</summary>
+    public const string DevelopmentNodeMismatch =
+        "The memory kit needs Node 22, and the node on the PATH is another version. Run build/memory-kit/setup-dev.ps1: it puts Node 22 in build/memory-kit/.node for the kit.";
 
     /// <param name="appDirectory">The folder of the app's executable.</param>
     /// <param name="isDevelopmentBuild">True for a Debug build, which may use the source tree's kit.</param>
     /// <param name="fileExists">Tells whether a file exists. A parameter so tests need no real files.</param>
     /// <param name="directoryExists">Tells whether a folder exists.</param>
     /// <param name="findOnPath">Returns the full path of a program on the PATH, or null.</param>
+    /// <param name="versionOf">
+    /// Returns what a Node reports for <c>--version</c> (<c>v22.11.0</c>), or null. Asked only of the
+    /// Node on the PATH, and only when the source tree has no Node of its own.
+    /// </param>
     /// <param name="reason">Why there is none, in a sentence for the user; null when one was found.</param>
     public static MemoryKitCommand? Resolve(
         string appDirectory,
@@ -72,11 +88,13 @@ public static class MemoryKitCommandResolver
         Func<string, bool> fileExists,
         Func<string, bool> directoryExists,
         Func<string, string?> findOnPath,
+        Func<string, string?> versionOf,
         out string? reason)
     {
         ArgumentNullException.ThrowIfNull(fileExists);
         ArgumentNullException.ThrowIfNull(directoryExists);
         ArgumentNullException.ThrowIfNull(findOnPath);
+        ArgumentNullException.ThrowIfNull(versionOf);
 
         var windows = OperatingSystem.IsWindows();
         var bundledScript = Path.Combine(appDirectory, BundledFolder, ScriptName);
@@ -98,8 +116,21 @@ public static class MemoryKitCommandResolver
                     continue;
                 }
 
+                var local = windows ? Path.Combine(kit, LocalNodeFolder, "node.exe") : Path.Combine(kit, LocalNodeFolder, "bin", "node");
+                if (fileExists(local))
+                {
+                    reason = null;
+                    return new MemoryKitCommand(local, script, "development");
+                }
+
                 if (findOnPath(windows ? "node.exe" : "node") is { } node)
                 {
+                    if (!IsPinnedMajor(versionOf(node)))
+                    {
+                        reason = DevelopmentNodeMismatch;
+                        return null;
+                    }
+
                     reason = null;
                     return new MemoryKitCommand(node, script, "development");
                 }
@@ -114,6 +145,40 @@ public static class MemoryKitCommandResolver
         reason = Mem0Service.KitMissing;
         return null;
     }
+
+    /// <summary>What a Node reports for <c>--version</c>; null when it cannot be run or says nothing in time.</summary>
+    /// <remarks>A console child process without a window, ended when it takes longer than ten seconds.</remarks>
+    public static string? NodeVersion(string node)
+    {
+        try
+        {
+            using var process = Process.Start(ProcessTransport.CreateStartInfo(node, ["--version"]));
+            if (process is null)
+            {
+                return null;
+            }
+
+            process.StandardInput.Close();
+            var output = process.StandardOutput.ReadToEndAsync();
+            if (!process.WaitForExit(TimeSpan.FromSeconds(10)))
+            {
+                process.Kill(entireProcessTree: true);
+                return null;
+            }
+
+            return output.Result.Trim();
+        }
+        catch (Exception ex) when (ex is Win32Exception or InvalidOperationException or IOException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>True for <c>v22.x.y</c>.</summary>
+    internal static bool IsPinnedMajor(string? version) =>
+        version is { Length: > 1 } text && text[0] == 'v'
+        && int.TryParse(text.AsSpan(1, (text.IndexOf('.', StringComparison.Ordinal) is > 1 and var dot ? dot : text.Length) - 1), NumberStyles.None, CultureInfo.InvariantCulture, out var major)
+        && major == NodeMajor;
 }
 
 /// <summary>Starts the memory kit and returns the connection to it.</summary>
@@ -177,7 +242,7 @@ public sealed partial class MemoryKitLauncher(
             throw new MemoryKitUnavailableException(Mem0Service.NotLocal);
         }
 
-        var command = MemoryKitCommandResolver.Resolve(appDirectory, isDevelopmentBuild, File.Exists, Directory.Exists, AtkCommandResolver.FindOnPath, out var reason)
+        var command = MemoryKitCommandResolver.Resolve(appDirectory, isDevelopmentBuild, File.Exists, Directory.Exists, AtkCommandResolver.FindOnPath, MemoryKitCommandResolver.NodeVersion, out var reason)
             ?? throw new MemoryKitUnavailableException(reason ?? Mem0Service.KitMissing);
 
         Directory.CreateDirectory(dataDirectory);

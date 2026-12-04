@@ -622,11 +622,11 @@ public sealed partial class KnowledgeSearch(
     /// </summary>
     private async Task<float[]?> EmbedQuestionAsync(IEmbedder embedder, string query, TimeSpan? timeout, CancellationToken cancellationToken)
     {
-        using var limit = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        if (timeout is { } wait)
-        {
-            limit.CancelAfter(wait);
-        }
+        // On the search's clock, so that a test can say when the time for meaning is over.
+        using var timer = timeout is { } wait ? new CancellationTokenSource(wait, time) : null;
+        using var limit = timer is null
+            ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken)
+            : CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timer.Token);
 
         try
         {
