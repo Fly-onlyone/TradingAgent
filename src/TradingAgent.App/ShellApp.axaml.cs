@@ -318,6 +318,8 @@ public sealed partial class ShellApp : Application
             provider.GetRequiredService<ISettingsStore>(),
             provider.GetRequiredService<ISecretStore>(),
             new HttpClient { Timeout = _webTimeout }));
+        // Asks a model server of the user's for its models: no key, no redirect, a short wait.
+        services.AddSingleton(_ => new EmbeddingModelProbe(new HttpClient(new SocketsHttpHandler { AllowAutoRedirect = false }) { Timeout = EmbeddingModelProbe.Timeout }));
         services.AddSingleton<EmbeddingIndexer>();
         services.AddSingleton<KnowledgeSearch>();
         services.AddSingleton(provider => new BraveSearchClient(

@@ -215,9 +215,9 @@
     <Setter Property="BoxShadow" Value="{DynamicResource PaperShadow}" />
   </Style>
 
-  <!-- The surface of a menu, a select list or a popover: Material paper at elevation 8. -->
+  <!-- The surface of a select list: Material paper at elevation 8, opaque so that the page does not show through it. -->
   <Style Selector="Border.menuPaper">
-    <Setter Property="Background" Value="{DynamicResource PaperGlassBrush}" />
+    <Setter Property="Background" Value="{DynamicResource MenuPaperBrush}" />
     <Setter Property="CornerRadius" Value="{DynamicResource RadiusBase}" />
     <Setter Property="BoxShadow" Value="{DynamicResource Elevation8Shadow}" />
     <Setter Property="ClipToBounds" Value="False" />

@@ -138,6 +138,8 @@ public static class ThemeBuilder
         AddColor(resources, "Sidebar", Alpha(surface.Elevated, glass.SidebarOpacity));
         AddColor(resources, "Header", Alpha(surface.Elevated, glass.HeaderOpacity));
         AddColor(resources, "PaperGlass", Over(tint, Alpha(surface.Glass, 0.7)));
+        // The list of a select must not show the page through it: the same tint over the opaque elevated colour.
+        AddColor(resources, "MenuPaper", Over(tint, surface.Elevated));
         AddColor(resources, "Tooltip", Alpha(surface.Tooltip, 0.9));
         AddColor(resources, "TooltipBorder", Alpha(primary, 0.12));
         AddColor(resources, "Muted", surface.Muted);

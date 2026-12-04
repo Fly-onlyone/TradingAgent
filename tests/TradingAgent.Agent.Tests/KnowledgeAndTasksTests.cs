@@ -214,6 +214,22 @@ public sealed class EmbeddingTests : IDisposable
     }
 
     [Fact]
+    public async Task Llama_has_a_usual_address_but_no_usual_model_and_sends_no_key()
+    {
+        Assert.Equal(["none", "ollama", "lmstudio", "llama", "openai", "custom"], EmbedderResolver.Providers);
+        Assert.Equal(("http://127.0.0.1:9931/v1", string.Empty), EmbedderResolver.DefaultsFor(EmbedderResolver.Llama));
+
+        _harness.Secrets.Save(SecretNames.OpenAiApiKey, "test-openai-key");
+        _harness.Settings.SetValue(SettingKeys.EmbeddingProvider, EmbedderResolver.Llama);
+        Assert.Null(_harness.Embedders.Resolve());
+
+        _harness.Settings.SetValue(SettingKeys.EmbeddingModel, "Qwen/Qwen3-Embedding-0.6B-GGUF:Q8_0");
+        Assert.Equal("llama:Qwen/Qwen3-Embedding-0.6B-GGUF:Q8_0", _harness.Embedders.Resolve()!.Name);
+        await _harness.Embedders.Resolve()!.EmbedAsync(["a"], TestContext.Current.CancellationToken);
+        Assert.Equal(("http://127.0.0.1:9931/v1/embeddings", null), (_harness.Embedding.Requests[0].Url.ToString(), _harness.Embedding.Requests[0].Authorization));
+    }
+
+    [Fact]
     public async Task The_openai_key_goes_to_openai_and_to_no_address_the_user_typed()
     {
         _harness.Secrets.Save(SecretNames.OpenAiApiKey, "test-openai-key");

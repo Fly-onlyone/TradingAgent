@@ -29,8 +29,13 @@ rank fusion):
 - **By words**: the FTS5 index of each table. What was typed is turned into quoted words joined with
   OR (`FtsQuery.From`), so nothing typed is read as query syntax.
 - **By meaning**: embeddings, when the user chose a provider on the Knowledge page. Ollama and
-  LM Studio on this computer, OpenAI, or any server that speaks the OpenAI embeddings API. None by
-  default: then the search uses words only, and says so.
+  LM Studio and llama.cpp servers (Hugging Face's Llama app, default address port 9931; a plain
+  `llama-server` uses 8080) on this computer, OpenAI, or any server that speaks the OpenAI embeddings
+  API. None by default: then the search uses words only, and says so.
+- **The models a local server offers**: for Ollama, LM Studio, llama and custom the page asks the server
+  (`EmbeddingModelProbe`, `GET {address}/models`, 3 seconds, no key, no redirect) and offers the ids
+  it finds. A provider with no usual model (llama, custom) takes the model of a server that offers
+  only one. The model can still be typed.
 
 Vectors are stored as BLOBs in `vectors` and compared in memory one by one. That is fast enough for
 what one person collects, and it needs no SQLite extension, which the Native AOT build could not

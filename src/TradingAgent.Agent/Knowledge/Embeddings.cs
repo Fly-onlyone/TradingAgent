@@ -40,8 +40,8 @@ public sealed class EmbeddingException : Exception
 }
 
 /// <summary>
-/// An embedding provider that speaks the OpenAI embeddings API: OpenAI itself, and Ollama and
-/// LM Studio on this computer.
+/// An embedding provider that speaks the OpenAI embeddings API: OpenAI itself, and Ollama,
+/// LM Studio and llama.cpp servers on this computer.
 /// </summary>
 public sealed class OpenAiCompatibleEmbedder(HttpClient http, string name, string baseUrl, string model, string? apiKey) : IEmbedder
 {
@@ -151,16 +151,20 @@ public sealed class EmbedderResolver(ISettingsStore settings, ISecretStore secre
     public const string None = "none";
     public const string Ollama = "ollama";
     public const string LmStudio = "lmstudio";
+    public const string Llama = "llama";
     public const string OpenAi = "openai";
     public const string Custom = "custom";
 
-    public static IReadOnlyList<string> Providers { get; } = [None, Ollama, LmStudio, OpenAi, Custom];
+    public static IReadOnlyList<string> Providers { get; } = [None, Ollama, LmStudio, Llama, OpenAi, Custom];
 
     /// <summary>The address and model a provider is used with when the settings leave them empty.</summary>
     public static (string BaseUrl, string Model) DefaultsFor(string provider) => provider switch
     {
         Ollama => ("http://localhost:11434/v1", "nomic-embed-text"),
         LmStudio => ("http://localhost:1234/v1", "text-embedding-nomic-embed-text-v1.5"),
+        // No default model: a llama.cpp server serves whatever model the user loaded. Port 9931 is the
+        // one the Hugging Face Llama app starts its server on; a plain llama.cpp server uses 8080.
+        Llama => ("http://127.0.0.1:9931/v1", string.Empty),
         OpenAi => ("https://api.openai.com/v1", "text-embedding-3-small"),
         _ => (string.Empty, string.Empty),
     };
@@ -169,7 +173,7 @@ public sealed class EmbedderResolver(ISettingsStore settings, ISecretStore secre
     public IEmbedder? Resolve()
     {
         var provider = settings.GetValue(SettingKeys.EmbeddingProvider);
-        if (provider is not (Ollama or LmStudio or OpenAi or Custom))
+        if (provider is not (Ollama or LmStudio or Llama or OpenAi or Custom))
         {
             return null;
         }
