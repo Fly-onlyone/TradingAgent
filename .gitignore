@@ -55,3 +55,5 @@ publish/
 *.DotSettings.user
 # Crash database the Sentry native SDK creates in the working directory of a run
 .sentry-native/
+# Packages of the memory kit, installed in place for a Debug run (build/memory-kit/bundle.ps1)
+build/memory-kit/node_modules/
