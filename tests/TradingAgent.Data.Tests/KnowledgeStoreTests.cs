@@ -29,7 +29,7 @@ public sealed class KnowledgeStoreTests : IDisposable
         Assert.Equal(kept.Id, Assert.Single(memories.Search("leverage", 10)).Id);
         Assert.Equal(["leverage"], memories.Get(kept.Id)!.Tags);
 
-        Assert.True(memories.Update(kept.Id, "trading_context", "The user trades spot only."));
+        Assert.True(memories.Update(kept.Id, "trading_context", "The user trades spot only.", MemoryEditor.App));
 
         Assert.Empty(memories.Search("never", 10));
         Assert.Equal("trading_context", Assert.Single(memories.Search("spot", 10)).Category);
@@ -117,7 +117,7 @@ public sealed class KnowledgeStoreTests : IDisposable
         Assert.Equal("lesson", Assert.Single(memories.Search("lesson", 10)).Category);
 
         // A changed category is searched at once, and the old one no longer finds it.
-        Assert.True(memories.Update(tagged.Id, "preference", "The user follows this coin closely."));
+        Assert.True(memories.Update(tagged.Id, "preference", "The user follows this coin closely.", MemoryEditor.App));
         Assert.Empty(memories.Search("watchlist", 10));
         Assert.Equal(tagged.Id, Assert.Single(memories.Search("preference", 10)).Id);
     }
@@ -139,8 +139,52 @@ public sealed class KnowledgeStoreTests : IDisposable
         Assert.False(memories.SetPinned("000000000000000000000000", true));
 
         // A change of the text does not change who wrote the memory first.
-        memories.Update(fromTask.Id, "general", "Corrected by the user.");
+        memories.Update(fromTask.Id, "general", "Corrected by the user.", MemoryEditor.App);
         Assert.Equal(MemoryOrigin.Task, memories.Get(fromTask.Id)!.Origin);
+    }
+
+    [Theory]
+    [InlineData(MemoryOrigin.Auto)]
+    [InlineData(MemoryOrigin.Consolidation)]
+    [InlineData(MemoryOrigin.Task)]
+    [InlineData(MemoryOrigin.AgentChat)]
+    public void A_memory_the_user_edits_becomes_the_users_own(MemoryOrigin origin)
+    {
+        var memories = new MemoryRepository(_temp.Database, _time);
+        var memory = memories.Add("general", "The user trades spot.", origin);
+
+        Assert.True(memories.Update(memory.Id, "general", "The user trades spot and swaps.", MemoryEditor.User));
+
+        var kept = memories.Get(memory.Id)!;
+        Assert.Equal((MemoryOrigin.User, "The user trades spot and swaps."), (kept.Origin, kept.Content));
+    }
+
+    [Fact]
+    public void An_edit_by_the_app_keeps_the_origin()
+    {
+        var memories = new MemoryRepository(_temp.Database, _time);
+        var memory = memories.Add("general", "The user trades spot.", MemoryOrigin.Auto);
+
+        Assert.True(memories.Update(memory.Id, "general", "The user trades spot and swaps.", MemoryEditor.App));
+
+        Assert.Equal(MemoryOrigin.Auto, memories.Get(memory.Id)!.Origin);
+    }
+
+    [Theory]
+    [InlineData(MemoryEditor.User)]
+    [InlineData(MemoryEditor.App)]
+    public void A_replaced_memory_is_not_changed_by_an_edit_that_comes_too_late(MemoryEditor editor)
+    {
+        var memories = new MemoryRepository(_temp.Database, _time);
+        var old = memories.Add("general", "The user trades spot.", MemoryOrigin.Auto);
+        var merged = memories.Add("general", "The user trades spot only.", MemoryOrigin.Consolidation);
+        Assert.True(memories.MarkReplaced(old.Id, merged.Id));
+
+        Assert.False(memories.Update(old.Id, "lesson", "An edit typed before the merge.", editor));
+        Assert.False(memories.Update("000000000000000000000000", "general", "No such memory.", editor));
+
+        var kept = memories.Get(old.Id)!;
+        Assert.Equal(("general", "The user trades spot.", MemoryOrigin.Auto, merged.Id), (kept.Category, kept.Content, kept.Origin, kept.ReplacedBy));
     }
 
     [Fact]
@@ -221,7 +265,7 @@ public sealed class KnowledgeStoreTests : IDisposable
         switch (change)
         {
             case "edited":
-                memories.Update(changed.Id, "preference", "The user now allows 5x leverage on BTC.");
+                memories.Update(changed.Id, "preference", "The user now allows 5x leverage on BTC.", MemoryEditor.App);
                 break;
             case "pinned":
                 memories.SetPinned(changed.Id, true);
@@ -334,7 +378,7 @@ public sealed class KnowledgeStoreTests : IDisposable
 
         var added = Assert.Throws<MemoryRefusedException>(() => memories.Add("general", text, MemoryOrigin.User));
         var tagged = Assert.Throws<MemoryRefusedException>(() => memories.Add("general", "A plain sentence.", MemoryOrigin.AgentChat, [text]));
-        var updated = Assert.Throws<MemoryRefusedException>(() => memories.Update(kept.Id, "general", text));
+        var updated = Assert.Throws<MemoryRefusedException>(() => memories.Update(kept.Id, "general", text, MemoryEditor.App));
 
         Assert.Equal((reason, reason, reason), (added.Message, tagged.Message, updated.Message));
         Assert.Equal("The user trades spot only.", Assert.Single(memories.List(null, 10)).Content);
@@ -553,11 +597,11 @@ public sealed class KnowledgeStoreTests : IDisposable
         Assert.Empty(index.Vectors(kind, "ollama:b"));
 
         // The same text written again keeps the vector: it still stands for the text.
-        memories.Update(memory.Id, "general", "The user likes range trading.");
+        memories.Update(memory.Id, "general", "The user likes range trading.", MemoryEditor.App);
         Assert.Empty(index.Pending(kind, "ollama:a", 10));
 
         // A changed text and a removed item both drop the vector.
-        memories.Update(memory.Id, "general", "The user likes trend trading.");
+        memories.Update(memory.Id, "general", "The user likes trend trading.", MemoryEditor.App);
         Assert.Single(index.Pending(kind, "ollama:a", 10));
         index.Store(kind, memory.Id, "ollama:a", "x", [1f, 0f]);
         memories.Delete(memory.Id);
@@ -651,7 +695,7 @@ public sealed class KnowledgeStoreTests : IDisposable
         news.Insert(news.ListSources()[0].Id, new NewArticle("https://news.example.com/dated", "Dated", "Has a date.", 1000, []));
         news.Insert(news.ListSources()[0].Id, new NewArticle("https://news.example.com/undated", "Undated", "Has none.", null, []));
         _time.Now += TimeSpan.FromHours(1);
-        memories.Update(observation.Id, "market_observation", "Funding is low.");
+        memories.Update(observation.Id, "market_observation", "Funding is low.", MemoryEditor.App);
         var memory = KnowledgeIndex.Find("agent_memory")!;
 
         var loaded = index.Load(memory, [(observation.Id, 1), (pinned.Id, 1), (rationale.Id, 1), .. stays.Select(item => (item.Id, 1.0))]);

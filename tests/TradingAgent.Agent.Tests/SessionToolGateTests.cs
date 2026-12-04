@@ -49,11 +49,24 @@ public sealed class SessionToolGateTests : IDisposable
     }
 
     [Fact]
-    public async Task A_session_that_cannot_be_found_is_not_this_gates_business()
+    public async Task A_call_whose_session_cannot_be_found_is_refused_with_a_sentence_the_model_can_act_on()
     {
         var outcome = await InvokeAsync("no-such-session");
 
-        Assert.Equal(ToolCallStatus.Succeeded, outcome.Status);
+        Assert.Equal((ToolCallStatus.Denied, SessionToolGate.NoSession), (outcome.Status, outcome.Content));
+        Assert.Empty(_tool.Inputs);
+    }
+
+    [Fact]
+    public async Task A_call_that_arrives_after_its_hidden_session_was_deleted_is_not_judged_as_a_chats()
+    {
+        var session = _store.Sessions.Create(SessionKind.Subagent, "Hidden", purpose: SessionPurpose.Memory);
+        Assert.True(_store.Sessions.Delete(session.Id));
+
+        var outcome = await InvokeAsync(session.Id);
+
+        Assert.Equal((ToolCallStatus.Denied, SessionToolGate.NoSession), (outcome.Status, outcome.Content));
+        Assert.Empty(_tool.Inputs);
     }
 
     [Fact]

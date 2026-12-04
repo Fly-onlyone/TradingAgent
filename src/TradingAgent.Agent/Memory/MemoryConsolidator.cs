@@ -52,9 +52,12 @@ public sealed record ConsolidationResult(ConsolidationOutcome Outcome, int Candi
 /// The numbers of the memories to replace. An entry that was not a whole number is kept as 0, which
 /// is never the number of a memory, so that the plan is refused for it.
 /// </param>
-/// <param name="Category">The category in lower case; null when it was missing or not text.</param>
 /// <param name="Content">The merged text without the space around it; null when it was missing, blank or not text.</param>
-internal sealed record ProposedMerge(IReadOnlyList<int> Replace, string? Category, string? Content);
+/// <remarks>
+/// It has no category. A reply may still name one, and it is not read: the merged memory keeps the
+/// category of the memories it replaces, so the model cannot move a rule into another category.
+/// </remarks>
+internal sealed record ProposedMerge(IReadOnlyList<int> Replace, string? Content);
 
 /// <summary>
 /// Tidies the memories once a night: asks the model which of them say the same thing, and puts one
@@ -90,8 +93,22 @@ internal sealed record ProposedMerge(IReadOnlyList<int> Replace, string? Categor
 /// <para>
 /// <b>A merge may shorten, never invent.</b> <see cref="MinKnownWords"/> of the words of a merged text
 /// must occur in the memories it replaces. That is a coarse check: it stops a text about something
-/// else, not one wrong number. The instruction asks for the rest, and the old memories stay
-/// restorable for that reason.
+/// else, not one wrong word.
+/// </para>
+/// <para>
+/// <b>A merge must not change what a rule says.</b> "Never uses more than 2x leverage" and "uses 2x
+/// leverage" share nearly every word and say the opposite. Three more checks, all in C#:
+/// </para>
+/// <list type="bullet">
+/// <item>The memories of one merge all have the same category, and the merged memory gets it. The
+/// category decides where a memory is shown to the model, so the model does not choose it.</item>
+/// <item>Every word with a digit in it ("2x", "50000") is the same on both sides: none dropped, none
+/// new.</item>
+/// <item>A negating or limiting word (<see cref="_limiting"/>) is on both sides or on neither.</item>
+/// </list>
+/// <para>
+/// They are nets, not proof: a merge can still say "above" where the old memory said "below". The
+/// instruction asks for the rest, and the old memories stay restorable for that reason.
 /// </para>
 /// <para>
 /// <b>Next to automatic saving.</b> The two may run at the same moment, and need no lock between
@@ -155,11 +172,10 @@ public sealed partial class MemoryConsolidator(
         """
         Each line of the block is one memory the app keeps about the user: its number, its category in brackets, then its text. Find the groups of memories that say the same thing, or that one sentence can hold without losing a fact, and write one merged text for each group.
 
-        Merge only what truly overlaps. Most memories stay as they are, and a memory that stands alone is not mentioned. A merged text keeps every fact, number and condition of the memories it replaces, and never adds anything that is not in them. It is one or two full sentences that make sense on their own, at most 500 characters.
+        Merge only what truly overlaps, and only memories of the same category: the merged memory keeps that category. Most memories stay as they are, and a memory that stands alone is not mentioned. A merged text keeps every fact, number and condition of the memories it replaces, and never adds anything that is not in them. Copy every number as it is written. Keep every word that forbids or limits, such as "never", "not", "only", "at most", "below": a merge must not change what a rule says. It is one or two full sentences that make sense on their own, at most 500 characters.
 
-        Reply with JSON only: {"merges":[{"replace":[3,7],"category":"...","content":"..."}]}
+        Reply with JSON only: {"merges":[{"replace":[3,7],"content":"..."}]}
         "replace" holds the numbers of the memories the text takes the place of: at least two, only numbers from the block, and no number in two merges.
-        "category" is one of: preference, watchlist, trading_context, market_observation, decision_rationale, lesson, general.
         Reply {"merges":[]} when nothing should be merged.
         """;
 
@@ -178,6 +194,27 @@ public sealed partial class MemoryConsolidator(
     /// </summary>
     private static readonly MemoryOrigin[] _mergeable =
         [MemoryOrigin.AgentChat, MemoryOrigin.Trade, MemoryOrigin.Auto, MemoryOrigin.Consolidation];
+
+    /// <summary>
+    /// Words that forbid or limit. A merge that has one on one side only (the old memories, or the
+    /// merged text) is left out: it may have turned "never more than 2x" into "2x".
+    /// </summary>
+    /// <remarks>
+    /// A coarse net, and English only. It does not know what a sentence means: it misses a negation
+    /// in other words ("refuses to") or in another language, and it lets a merge pass that swapped
+    /// one of these words for another. It is still worth having, because the cheapest way for a
+    /// merge to go wrong is to drop the one short word that made a sentence a rule, and that it
+    /// catches. Matched on whole words as <see cref="KnowledgeSearch.WordsOf"/> splits them. That
+    /// splitter cuts "don't" into "don" and "t", so "t" stands for every "n't". "stop" is left out
+    /// on purpose: here it is nearly always the noun (a stop order), and counted as a limiting word
+    /// it would hide a "never" or a "without" that was dropped next to it.
+    /// </remarks>
+    private static readonly HashSet<string> _limiting = new(StringComparer.Ordinal)
+    {
+        "not", "no", "never", "none", "without", "t", "dont", "doesnt", "wont", "cant", "cannot",
+        "avoid", "only", "except", "unless", "max", "maximum", "min", "minimum", "most", "least",
+        "below", "above", "under", "over",
+    };
 
     private readonly SemaphoreSlim _one = new(1, 1);
     private CancellationTokenSource? _stop;
@@ -383,7 +420,8 @@ public sealed partial class MemoryConsolidator(
                 }
             }
 
-            merges.Add(new ProposedMerge(numbers, MemoryRun.Text(item, "category")?.ToLowerInvariant(), MemoryRun.Text(item, "content")));
+            // A "category" the model wrote all the same is not read: see ProposedMerge.
+            merges.Add(new ProposedMerge(numbers, MemoryRun.Text(item, "content")));
         }
 
         return merges;
@@ -429,15 +467,20 @@ public sealed partial class MemoryConsolidator(
         List<StoredMemory> candidates)
     {
         var numbers = merge.Replace.Distinct().ToList();
-        if (numbers.Count < 2
-            || merge.Category is not { } category
-            || !MemoryRepository.Categories.Contains(category)
-            || merge.Content is not { Length: <= MaxContentCharacters } content)
+        if (numbers.Count < 2 || merge.Content is not { Length: <= MaxContentCharacters } content)
         {
             return null;
         }
 
         var replaced = numbers.ConvertAll(number => candidates[number - 1]);
+
+        // The category decides where a memory is shown to the model. Memories of two categories are
+        // not merged, and the merged one keeps the category they share: the model does not choose it.
+        var category = MemoryRepository.Normalize(replaced[0].Category);
+        if (replaced.Any(memory => MemoryRepository.Normalize(memory.Category) != category))
+        {
+            return null;
+        }
 
         // A memory that stops being true on a day cannot be merged with one that lasts, or with one
         // that stops on another day: the merged memory would give one of them the wrong end.
@@ -446,9 +489,8 @@ public sealed partial class MemoryConsolidator(
             return null;
         }
 
-        var words = KnowledgeSearch.WordsOf(content);
-        var known = new HashSet<string>(replaced.SelectMany(memory => KnowledgeSearch.WordsOf(memory.Content)), StringComparer.Ordinal);
-        if (words.Count == 0 || words.Count(known.Contains) < words.Count * MinKnownWords)
+        var known = MemoryRun.WordsOf(replaced.Select(memory => memory.Content));
+        if (!MemoryRun.RestsOn(content, known, MinKnownWords) || ChangesARule(KnowledgeSearch.WordsOf(content), known))
         {
             return null;
         }
@@ -472,6 +514,24 @@ public sealed partial class MemoryConsolidator(
 
         return (replaced, category, content, tags);
     }
+
+    /// <summary>
+    /// True when a merged text may say something else than the memories it replaces, though it shares
+    /// their words: a number was dropped or is new, or a word that forbids or limits is on one side only.
+    /// </summary>
+    /// <param name="merged">The words of the merged text.</param>
+    /// <param name="old">The words of all the memories it replaces.</param>
+    /// <remarks>
+    /// A number is any word with a digit in it, compared as a whole word: "2x" is not "2", and "20x"
+    /// is not "2x". The words that forbid or limit are not compared one by one: "never more than" may
+    /// become "at most" in a faithful merge. Only having none where there was one, or one where there
+    /// was none, is refused.
+    /// </remarks>
+    private static bool ChangesARule(HashSet<string> merged, HashSet<string> old) =>
+        !merged.Where(HoldsDigit).ToHashSet(StringComparer.Ordinal).SetEquals(old.Where(HoldsDigit))
+        || merged.Overlaps(_limiting) != old.Overlaps(_limiting);
+
+    private static bool HoldsDigit(string word) => word.Any(char.IsDigit);
 
     private ConsolidationResult Apply(IReadOnlyList<ProposedMerge> plan, List<StoredMemory> candidates)
     {

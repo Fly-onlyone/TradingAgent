@@ -21,7 +21,9 @@ namespace TradingAgent.Agent.Orders;
 /// When the closing order was placed from a chat, the chat is handed to automatic memory saving with
 /// the lesson (<see cref="IMemoryAutoSave.RequestForTrade"/>). An order a scheduled task placed, or
 /// one OKX made itself (a stop that triggered), hands over nothing: only a trade the user took part
-/// in says something about the user.
+/// in says something about the user. And only a trade that closed within <see cref="AskWithin"/>:
+/// when the user deletes the trade lessons on the Admin page, the next pass writes every lesson
+/// again, and without the limit each of them would cost a model call.
 /// </para>
 /// </remarks>
 public sealed partial class TradeLearner(
@@ -33,6 +35,16 @@ public sealed partial class TradeLearner(
     IMemoryAutoSave? autoSave = null)
     : IBackgroundService, IDisposable
 {
+    /// <summary>
+    /// How long after a trade closed its chat is still handed to automatic memory saving.
+    /// </summary>
+    /// <remarks>
+    /// A lesson is written within minutes of the close, so a day is generous: it covers a night the
+    /// app was not running. A lesson written later than that is a lesson written again, after the
+    /// user deleted the trade lessons, and says nothing new about the user.
+    /// </remarks>
+    public static readonly TimeSpan AskWithin = TimeSpan.FromHours(24);
+
     private static readonly TimeSpan _interval = TimeSpan.FromMinutes(5);
     private CancellationTokenSource? _stop;
     private Task? _loop;
@@ -152,6 +164,7 @@ public sealed partial class TradeLearner(
         }
 
         var lessons = 0;
+        var askedSince = time.GetUtcNow().Subtract(AskWithin).ToUnixTimeMilliseconds();
         foreach (var result in Compute(fills, symbol => IsDerivative(symbol) ? contracts.GetValueOrDefault(symbol) : 1))
         {
             trades.SetResult(result);
@@ -159,8 +172,10 @@ public sealed partial class TradeLearner(
             if (trades.InsertLesson(result, summary, Context(result)))
             {
                 lessons++;
-                // Only for a lesson written now: a lesson is written once per order, so the chat is asked once.
-                if (autoSave is not null && trades.ChatOfOrder(result.OrderId) is { } chat)
+                // Only for a lesson written now, and only for a trade that closed lately: a lesson of
+                // an old trade is one written again after the lessons were deleted, and a pass that
+                // writes hundreds of those must not ask the model hundreds of times.
+                if (autoSave is not null && result.ClosedAt >= askedSince && trades.ChatOfOrder(result.OrderId) is { } chat)
                 {
                     autoSave.RequestForTrade(chat, summary);
                 }

@@ -73,6 +73,10 @@ internal sealed partial class MemoryViewModel : PageViewModel
     /// <summary>The filter that shows the memories another one replaced, instead of a category.</summary>
     public const string ReplacedFilter = "replaced";
 
+    /// <summary>What the page says when an edit found its memory replaced or gone.</summary>
+    public const string NotSaved =
+        "Not saved: this memory was replaced or removed while you were editing it. Your text is still in the form; add it as a new memory if you want to keep it.";
+
     private const int ListLimit = 300;
 
     private readonly MemoryRepository _memories;
@@ -186,15 +190,21 @@ internal sealed partial class MemoryViewModel : PageViewModel
         Reload();
     }
 
-    /// <summary>Saves the form over the chosen memory.</summary>
+    /// <summary>Saves the form over the chosen memory. The memory is the user's own from then on.</summary>
+    /// <remarks>
+    /// The nightly tidy-up or the agent may have replaced or deleted the memory while the user typed.
+    /// Then nothing is saved and the page says so: the text stays in the form, so that it can be added
+    /// as a new memory, and the list is read again, so that it shows what is there now.
+    /// </remarks>
     [RelayCommand(CanExecute = nameof(CanSave))]
     public void Save()
     {
         if (Selected is { } item)
         {
+            bool saved;
             try
             {
-                _memories.Update(item.Source.Id, Category, Content);
+                saved = _memories.Update(item.Source.Id, Category, Content, MemoryEditor.User);
             }
             catch (MemoryRefusedException ex)
             {
@@ -202,8 +212,12 @@ internal sealed partial class MemoryViewModel : PageViewModel
                 return;
             }
 
-            Message = string.Empty;
-            _indexer.Request();
+            Message = saved ? string.Empty : NotSaved;
+            if (saved)
+            {
+                _indexer.Request();
+            }
+
             Reload();
         }
     }

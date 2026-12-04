@@ -351,6 +351,44 @@ public sealed class PagesTests : IDisposable
     }
 
     [Fact]
+    public async Task A_memory_the_user_edits_on_the_page_is_written_by_the_user_afterwards()
+    {
+        var stored = _pages.Memories.Add("general", "The user trades spot.", MemoryOrigin.Auto);
+        var page = Memory();
+        page.Selected = Assert.Single(page.Items);
+        Assert.Equal("saved automatically from a chat", page.Selected.Origin);
+        page.Content = "The user trades spot and swaps.";
+
+        page.Save();
+        await page.Settled;
+
+        Assert.Equal(MemoryOrigin.User, _pages.Memories.Get(stored.Id)!.Origin);
+        Assert.Equal((string.Empty, "written by you"), (page.Message, Assert.Single(page.Items).Origin));
+    }
+
+    [Fact]
+    public async Task An_edit_of_a_memory_replaced_meanwhile_is_not_saved_and_the_page_says_so()
+    {
+        var old = _pages.Memories.Add("general", "The user trades spot.", MemoryOrigin.Auto);
+        var merged = _pages.Memories.Add("general", "The user trades spot only.", MemoryOrigin.Consolidation);
+        var page = Memory();
+        page.Selected = page.Items.Single(item => item.Source.Id == old.Id);
+        page.Content = "The user trades spot and swaps.";
+
+        // The nightly tidy-up runs while the user types.
+        Assert.True(_pages.Memories.MarkReplaced(old.Id, merged.Id));
+        page.Save();
+        await page.Settled;
+
+        Assert.Equal(MemoryViewModel.NotSaved, page.Message);
+        var kept = _pages.Memories.Get(old.Id)!;
+        Assert.Equal(("The user trades spot.", MemoryOrigin.Auto), (kept.Content, kept.Origin));
+        // The text stays in the form, and the list shows what is there now.
+        Assert.Equal("The user trades spot and swaps.", page.Content);
+        Assert.DoesNotContain(page.Items, item => item.Source.Id == old.Id);
+    }
+
+    [Fact]
     public async Task Memories_are_listed_filtered_searched_corrected_and_removed()
     {
         _pages.Memories.Add("preference", "The user trades spot only.", MemoryOrigin.AgentChat);

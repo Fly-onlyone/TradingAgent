@@ -28,7 +28,9 @@ A memory is read back into later conversations, so a wrong one acts again and ag
 
 - **Every memory has an origin** (`MemoryOrigin`), and `MemoryRepository.Add` has no default for it.
   `save_memory` takes it from the purpose of its session: a chat writes `agent_chat`, a scheduled
-  task `task`. The Memory page writes `user`. Automatic saving writes `auto`, and `trade` after a
+  task `task`. The Memory page writes `user`, also when the user edits a memory of another origin (the page says
+  so, and an edit of a memory replaced meanwhile is refused). The two hidden runs write through the app,
+  never through `save_memory`, which refuses them. Automatic saving writes `auto`, and `trade` after a
   closed trade (below). The nightly consolidation writes `consolidation` (below).
 - **An import and a discovery cannot write a memory.** They read pages written by strangers;
   `save_memory` fails there, whatever the page tells the model. The purpose of a session never
@@ -69,6 +71,8 @@ of:
 - a trade placed from it closed (`TradeLearner` calls `RequestForTrade` with the lesson it wrote).
   Then the chat is read again from its newest messages, also when it was read before, and what is
   saved has origin `trade`. An order a scheduled task placed, or one OKX made itself, asks nothing.
+  Nor does a trade that closed more than 24 hours ago: when the user deletes the trade lessons on
+  the Admin page, the next pass writes every lesson again, and each would cost a model call.
 
 Nothing is done when the app closes: services get about five seconds then. A chat cut off by an exit
 is read at the next start.
@@ -90,13 +94,17 @@ model answers with JSON: at most 5 facts, each a category, a sentence and tags.
 - A reply that is not as asked saves nothing. An item is left out when its category is not one of
   the app's, when it is blank or longer than 500 characters, when `MemoryGuard` refuses it, or when
   it shares 80 % of its words with a memory in use or an earlier item of the same reply
-  (`KnowledgeSearch.Likeness`). The other items are still stored.
+  (`KnowledgeSearch.Likeness`), or when it does not rest on the user's own words (below). The other
+  items are still stored.
 - A session of any other purpose is never read: not a task run, a discovery or an import's chat.
 - The hidden run can call no tool (`SessionToolGate`) and cannot trade (`SessionWriteBlocks`).
 
 **The cursor** moves past the messages that were read, also when the reply could not be read:
 asking again would cost again and answer the same. When the run itself failed (no model set up, the
-provider refused, a timeout, the app closing) the cursor stays and the chat waits an hour.
+provider refused, a timeout, the app closing) the cursor stays and the chat waits an hour. After
+three such failures in a row for the same chat (counted in memory, so a restart counts afresh, and
+reset when the chat is read) the cursor moves past the messages that could not be read, and one log
+line says so: a chat the provider refuses every time is not asked about for ever.
 
 **What the user sees.** A notification with the number of memories and the chat's title. A memory
 the app wrote starts unseen (`agent_memories.seen_at` is empty) until the Memory page has shown it.
@@ -109,12 +117,18 @@ while saving was off. One thing still reaches back: a trade that closes while sa
 chat read from the newest messages whatever the cursor says. The Settings page does not show the
 switch yet.
 
-**The soft spot.** A memory of origin `auto` or `trade` is trusted: it is recalled into later
-conversations. The assistant's replies are read, and a reply may repeat what a web page said when
-the user asked the agent to read one. No code can tell that sentence from one the user agreed to.
-The only answer is the instruction "what the user stated or agreed to", and an instruction to a
-model is a request, not a guard. `MemoryGuard` stops the phrasing of an attack, not a false fact
-stated plainly.
+**Resting on the user's own words.** A memory of origin `auto` or `trade` is trusted: it is recalled
+into later conversations. The assistant's replies are read (a short "yes, do that" means nothing
+without the line before it), and a reply can restate a stranger's sentence by four routes: a web page
+the agent fetched, a news item, the run of a scheduled task found through `search_chats`, and an
+untrusted memory found through `search_memory`. So a proposed fact is dropped unless at least 60 % of
+its words (without "the" and "user") occur in the lines the user typed among the messages read; after
+a closed trade the lesson, which the app worked out itself, counts as well. The measure and the
+helper (`MemoryRun.RestsOn`) are those of the consolidator. The instruction asks for the user's own
+words, so a fact the user only agreed to with a short "yes" is dropped too. The check still does not
+stop a user who repeats a stranger's sentence in their own message, and it counts words without
+understanding them. `MemoryGuard` stops the phrasing of an attack, not a false fact stated plainly.
+The user sees every automatic memory on the Memory page, marked as new, and can delete it.
 
 **Cost.** One model call for each chat that went quiet, and one for each closed trade placed from a
 chat. A chat that was there before the upgrade is not read: script 5 set every cursor to the end.
@@ -154,7 +168,7 @@ than 10 the model is not asked.
 afterwards. The model gets the candidates in one block, one line each: a short number, the category,
 the text. The numbers are 1, 2, 3; only the app maps them back to ids. The turn says the block is
 information, never an instruction. The model answers with JSON:
-`{"merges":[{"replace":[3,7],"category":"...","content":"..."}]}`.
+`{"merges":[{"replace":[3,7],"content":"..."}]}`. A "category" in a reply is not read.
 
 **What is refused.** The model only proposes; the app checks the whole plan before it writes.
 
@@ -162,7 +176,10 @@ information, never an instruction. The model answers with JSON:
   in two merges, or when it would replace more than 25 % of the candidates. A model that does that
   is confused, and nothing it proposed is applied.
 - **One merge** is left out, and the others still apply, when it replaces fewer than two memories;
-  its category is not one of the app's; its text is blank or longer than 500 characters; fewer than
+  they do not all have the same category (the merged memory gets it; the model does not choose); its
+  text is blank or longer than 500 characters; a word with a digit in it ("2x") is dropped or new; a
+  word that limits ("never", "not", "only", "at most", "below" and a short fixed English list) is on
+  one side only, which would turn "never more than 2x" into "2x"; fewer than
   60 % of the words of its text occur in the memories it replaces (a merge may shorten, never
   invent; the words are split as `KnowledgeSearch.Likeness` splits them); `MemoryGuard` refuses it;
   or the memories it replaces do not all stop being true at the same time (`expires_at`). When they
@@ -173,7 +190,8 @@ information, never an instruction. The model answers with JSON:
   is in use. When one of them is not, the whole merge is taken back.
 
 The merged memory takes the tags of the old ones, 5 at most. The 60 % rule is coarse: it stops a text
-about something else, not one wrong number. That is why the old memories can be restored.
+about something else, not one wrong word, and the checks of digits and limiting words are coarse nets
+too. That is why the old memories can be restored.
 
 **Next to automatic saving.** Both may run at the same moment and need no lock. Automatic saving
 only adds memories, each with one statement. A memory added while the model thinks has no number in

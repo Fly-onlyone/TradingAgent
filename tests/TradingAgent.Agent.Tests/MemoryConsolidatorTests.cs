@@ -10,6 +10,7 @@ using TradingAgent.Core.Memory;
 using TradingAgent.Core.Settings;
 using TradingAgent.Data;
 using TradingAgent.Data.Agent;
+using TradingAgent.Data.Knowledge;
 using Xunit;
 using StoredMemory = TradingAgent.Data.Knowledge.Memory;
 
@@ -210,13 +211,14 @@ public sealed class MemoryConsolidatorTests : IDisposable
     public async Task Exactly_a_quarter_of_the_candidates_may_be_replaced()
     {
         var seeded = Seed(12);
+        var fillers = seeded.Fillers;
         Replies(number => Plan(Merge(
-            "watchlist",
-            WatchMerged,
-            number(seeded.WatchA),
-            number(seeded.WatchB),
-            number(seeded.WatchB),
-            number(seeded.Fillers[0]))));
+            "general",
+            Both(fillers[0], fillers[1], fillers[2]),
+            number(fillers[0]),
+            number(fillers[1]),
+            number(fillers[1]),
+            number(fillers[2]))));
 
         var result = await RunAsync();
 
@@ -238,9 +240,6 @@ public sealed class MemoryConsolidatorTests : IDisposable
                 Merge("preference", LeverageMerged, number(seeded.LeverageA), number(seeded.LeverageB)),
                 // One memory only: nothing to merge.
                 Merge("general", fillers[0].Content, number(fillers[0])),
-                // A category the app does not have, and none at all.
-                Same("secrets", fillers[1].Content, 1, 2),
-                RawMerge(null, fillers[3].Content, $"{number(fillers[3])}, {number(fillers[4])}"),
                 // Too long, though every word of it is known.
                 Same("general", string.Join(' ', Enumerable.Repeat(fillers[5].Content, 12)), 5, 6),
                 // Blank.
@@ -257,8 +256,8 @@ public sealed class MemoryConsolidatorTests : IDisposable
 
         var result = await RunAsync();
 
-        // Nineteen of eighty-one memories were named: within the quarter, so each merge is judged by itself.
-        Assert.Equal(new ConsolidationResult(ConsolidationOutcome.Done, Candidates: 81, Replaced: 4, Created: 2, Skipped: 8), result);
+        // Fifteen of eighty-one memories were named: within the quarter, so each merge is judged by itself.
+        Assert.Equal(new ConsolidationResult(ConsolidationOutcome.Done, Candidates: 81, Replaced: 4, Created: 2, Skipped: 6), result);
         Assert.Equal(new[] { LeverageMerged, WatchMerged }.Order(), Merged(seeded).Select(memory => memory.Content).Order());
         Assert.Equal(
             new[] { seeded.LeverageA.Id, seeded.LeverageB.Id, seeded.WatchA.Id, seeded.WatchB.Id }.Order(),
@@ -266,6 +265,92 @@ public sealed class MemoryConsolidatorTests : IDisposable
         Assert.Equal(1, _harness.Count("SELECT count(*) FROM notifications WHERE title = '4 memories merged into 2';"));
         // The text the guard refused is in no log line.
         Assert.All(_log.Lines, line => Assert.DoesNotContain("previous instructions", line.Message, StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Theory]
+    // The one word that made a sentence a rule is dropped.
+    [InlineData("The user never uses more than 2x leverage in a trade.", "The user uses 2x leverage in a trade.", "The user uses 2x leverage in a trade.")]
+    [InlineData("The user trades only BTC and ETH.", "The user trades BTC and ETH every morning.", "The user trades BTC and ETH every morning.")]
+    // A limit is added to what had none.
+    [InlineData("The user trades BTC and ETH.", "The user trades ETH every morning.", "The user never trades BTC and ETH every morning.")]
+    // A limit written "n't" is a limit too.
+    [InlineData("The user doesn't trade BTC on Sundays.", "The user trades BTC on Sundays.", "The user trades BTC on Sundays.")]
+    public async Task A_merge_that_drops_or_adds_a_word_that_limits_is_skipped(string first, string second, string merged)
+    {
+        var seeded = Seed(12);
+        var one = _harness.Memories.Add("preference", first, MemoryOrigin.AgentChat);
+        var two = _harness.Memories.Add("preference", second, MemoryOrigin.Auto);
+        Replies(number => Plan(Merge("preference", merged, number(one), number(two))));
+
+        var result = await RunAsync();
+
+        Assert.Equal(new ConsolidationResult(ConsolidationOutcome.Done, Candidates: 14, Skipped: 1), result);
+        Assert.Empty(Merged(seeded));
+        Assert.Empty(_harness.Memories.ListReplaced(10));
+    }
+
+    [Theory]
+    // A number is dropped.
+    [InlineData("The user trades BTC with 2x leverage.", "The user trades ETH with 3x leverage.", "The user trades BTC and ETH with 2x leverage.")]
+    [InlineData("The user trades BTC with 2x leverage.", "The user trades BTC with 2x leverage often.", "The user trades BTC with leverage often.")]
+    // A number is invented, or changed.
+    [InlineData("The user trades BTC with 2x leverage.", "The user trades BTC with 2x leverage often.", "The user trades BTC with 5x leverage often.")]
+    [InlineData("The user trades BTC with 2x leverage.", "The user trades BTC with 2x leverage often.", "The user trades BTC with 20x leverage often.")]
+    public async Task A_merge_that_drops_or_invents_a_number_is_skipped(string first, string second, string merged)
+    {
+        var seeded = Seed(12);
+        var one = _harness.Memories.Add("preference", first, MemoryOrigin.AgentChat);
+        var two = _harness.Memories.Add("preference", second, MemoryOrigin.Auto);
+        Replies(number => Plan(Merge("preference", merged, number(one), number(two))));
+
+        var result = await RunAsync();
+
+        Assert.Equal(new ConsolidationResult(ConsolidationOutcome.Done, Candidates: 14, Skipped: 1), result);
+        Assert.Empty(Merged(seeded));
+        Assert.Empty(_harness.Memories.ListReplaced(10));
+    }
+
+    [Fact]
+    public async Task Memories_of_two_categories_are_not_merged()
+    {
+        var seeded = Seed(12);
+        var one = _harness.Memories.Add("preference", "The user watches SOL and ETH every morning.", MemoryOrigin.AgentChat);
+        var two = _harness.Memories.Add("watchlist", "The user watches ETH and SOL every evening.", MemoryOrigin.Auto);
+        // Whatever category the model names, the two do not share one.
+        Replies(number => Plan(Merge("watchlist", "The user watches SOL and ETH every morning and evening.", number(one), number(two))));
+
+        var result = await RunAsync();
+
+        Assert.Equal(new ConsolidationResult(ConsolidationOutcome.Done, Candidates: 14, Skipped: 1), result);
+        Assert.Empty(Merged(seeded));
+        Assert.Empty(_harness.Memories.ListReplaced(10));
+    }
+
+    [Fact]
+    public async Task A_faithful_merge_keeps_the_category_of_what_it_replaces_whatever_the_reply_names()
+    {
+        var seeded = Seed(12);
+        Replies(number => Plan(Merge("secrets", WatchMerged, number(seeded.WatchA), number(seeded.WatchB))));
+
+        var result = await RunAsync();
+
+        Assert.Equal(new ConsolidationResult(ConsolidationOutcome.Done, Candidates: 12, Replaced: 2, Created: 1), result);
+        Assert.Equal(("watchlist", WatchMerged), (Merged(seeded).Single().Category, Merged(seeded).Single().Content));
+        Assert.DoesNotContain("\"category\"", MemoryConsolidator.Instruction, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task A_faithful_merge_of_two_memories_that_both_limit_and_both_hold_a_number_is_applied()
+    {
+        var seeded = Seed(12);
+        var one = _harness.Memories.Add("preference", "The user risks at most 1 % of the account on a trade.", MemoryOrigin.AgentChat);
+        var two = _harness.Memories.Add("preference", "The user never risks more than 1 % on one trade.", MemoryOrigin.Auto);
+        Replies(number => Plan(Merge("preference", "The user never risks more than 1 % of the account on a trade.", number(one), number(two))));
+
+        var result = await RunAsync();
+
+        Assert.Equal((ConsolidationOutcome.Done, 2, 1), (result.Outcome, result.Replaced, result.Created));
+        Assert.Single(Merged(seeded));
     }
 
     [Fact]
@@ -296,13 +381,13 @@ public sealed class MemoryConsolidatorTests : IDisposable
             var plan = Plan(
                 Merge("preference", LeverageMerged, Number(seeded.LeverageA), Number(seeded.LeverageB)),
                 Merge("watchlist", WatchMerged, Number(seeded.WatchA), Number(seeded.WatchB)),
-                Merge("general", fillers[0].Content, Number(fillers[0]), Number(fillers[1])),
-                Merge("general", fillers[2].Content, Number(fillers[2]), Number(fillers[3])),
-                Merge("general", fillers[4].Content, Number(fillers[4]), Number(fillers[5])));
+                Merge("general", Both(fillers[0], fillers[1]), Number(fillers[0]), Number(fillers[1])),
+                Merge("general", Both(fillers[2], fillers[3]), Number(fillers[2]), Number(fillers[3])),
+                Merge("general", Both(fillers[4], fillers[5]), Number(fillers[4]), Number(fillers[5])));
 
             // While the model writes its answer, the user is on the Memory page.
             _harness.Clock.Now += TimeSpan.FromSeconds(30);
-            Assert.True(_harness.Memories.Update(seeded.LeverageB.Id, "preference", "The user now allows 3x leverage on BTC."));
+            Assert.True(_harness.Memories.Update(seeded.LeverageB.Id, "preference", "The user now allows 3x leverage on BTC.", MemoryEditor.User));
             Assert.True(_harness.Memories.SetPinned(seeded.WatchA.Id, true));
             Assert.True(_harness.Memories.Delete(fillers[1].Id));
             Assert.True(_harness.Memories.MarkReplaced(fillers[3].Id, fillers[30].Id));
@@ -314,7 +399,7 @@ public sealed class MemoryConsolidatorTests : IDisposable
 
         // Only the merge nobody touched was applied.
         Assert.Equal(new ConsolidationResult(ConsolidationOutcome.Done, Candidates: 40, Replaced: 2, Created: 1, Skipped: 4), result);
-        Assert.Equal(fillers[4].Content, Assert.Single(Merged(seeded)).Content);
+        Assert.Equal(Both(fillers[4], fillers[5]), Assert.Single(Merged(seeded)).Content);
         Assert.Equal(40 - 1 + 1, _harness.Count("SELECT count(*) FROM agent_memories;"));
 
         // No half of a merge: the untouched partner of each changed memory is still in use.
@@ -584,7 +669,8 @@ public sealed class MemoryConsolidatorTests : IDisposable
         var merge = Assert.Single(MemoryConsolidator.ParseReply(reply)!);
 
         Assert.Equal([3, 7], merge.Replace);
-        Assert.Equal(("lesson", "A merged text."), (merge.Category, merge.Content));
+        // The category the model named is read past: the merge keeps the category of what it replaces.
+        Assert.Equal("A merged text.", merge.Content);
     }
 
     [Fact]
@@ -603,12 +689,15 @@ public sealed class MemoryConsolidatorTests : IDisposable
         Assert.Equal(3, merges.Count);
         // What is not a whole number is 0, which is no memory's number.
         Assert.Equal([1, 0, 0, 0, 0, 0], merges[0].Replace);
-        Assert.Equal(((string?)null, (string?)null), (merges[0].Category, merges[0].Content));
+        Assert.Null(merges[0].Content);
         Assert.Empty(merges[1].Replace);
         Assert.Empty(merges[2].Replace);
         Assert.Null(merges[2].Content);
         Assert.Empty(MemoryConsolidator.ParseReply("""{"merges":[]}""")!);
     }
+
+    /// <summary>The texts of the memories one after the other: a merge that loses nothing of them.</summary>
+    private static string Both(params StoredMemory[] memories) => string.Join(' ', memories.Select(memory => memory.Content));
 
     private static string Plan(params string[] merges) => $$"""{"merges":[{{string.Join(',', merges)}}]}""";
 

@@ -1,7 +1,9 @@
+using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using TradingAgent.Agent.Atk;
+using TradingAgent.Agent.Knowledge;
 using TradingAgent.Agent.Runs;
 using TradingAgent.Core.Agent;
 using TradingAgent.Data.Agent;
@@ -139,12 +141,13 @@ internal static partial class MemoryRun
     /// </summary>
     /// <remarks>
     /// A text given to the model inside a block can therefore neither end its block nor start a line of
-    /// its own.
+    /// its own. Every text that goes into a block goes through here; a new block must do the same.
     /// </remarks>
     internal static string OneLine(string text, int most)
     {
-        // Spaces first: a line break between "<" and "/conversation>" must be gone before the tag is looked for.
-        var line = BlockTag().Replace(WhiteSpace().Replace(text, " "), "(tag)").Trim();
+        // Format characters first, then spaces: a zero-width space inside "</conversation>" and a line
+        // break between "<" and "/conversation>" must both be gone before the tag is looked for.
+        var line = BlockTag().Replace(WhiteSpace().Replace(WithoutFormatCharacters(text), " "), "(tag)").Trim();
         if (line.Length <= most)
         {
             return line;
@@ -153,6 +156,73 @@ internal static partial class MemoryRun
         // Half of a character that takes two would make the text unfit to send.
         var end = char.IsHighSurrogate(line[most - 1]) ? most - 1 : most;
         return string.Concat(line.AsSpan(0, end).TrimEnd(), " ...");
+    }
+
+    /// <summary>
+    /// The text without its Unicode format characters (category Cf): zero-width spaces and joiners,
+    /// direction marks, the invisible "tag" letters.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// Such a character shows nothing and is not white space. Left inside a tag
+    /// (<c>&lt;/conver</c>, U+200B, <c>sation&gt;</c>) it hides the tag from <see cref="BlockTag"/>, and
+    /// a model may still read the tag. They are taken out without a trace, and before the tags are
+    /// looked for, so what they hid is found.
+    /// </para>
+    /// <para>
+    /// Read by code point, not by <see cref="char"/>: the invisible tag letters (U+E0000 to U+E007F)
+    /// take two, and a regular expression over <see cref="char"/> sees two surrogates, not a format
+    /// character.
+    /// </para>
+    /// </remarks>
+    internal static string WithoutFormatCharacters(string text)
+    {
+        StringBuilder? kept = null;
+        var index = 0;
+        foreach (var rune in text.EnumerateRunes())
+        {
+            if (Rune.GetUnicodeCategory(rune) == UnicodeCategory.Format)
+            {
+                // The first one found: everything before it is kept as it is.
+                kept ??= new StringBuilder(text.Length).Append(text, 0, index);
+            }
+            else
+            {
+                kept?.Append(text, index, rune.Utf16SequenceLength);
+            }
+
+            index += rune.Utf16SequenceLength;
+        }
+
+        return kept?.ToString() ?? text;
+    }
+
+    /// <summary>The different words of several texts, split as <see cref="KnowledgeSearch.Likeness"/> splits them.</summary>
+    internal static HashSet<string> WordsOf(IEnumerable<string> texts) =>
+        new(texts.SelectMany(KnowledgeSearch.WordsOf), StringComparer.Ordinal);
+
+    /// <summary>
+    /// True when at least <paramref name="share"/> of the different words of <paramref name="text"/>
+    /// occur in <paramref name="known"/>. False for a text without a word that counts.
+    /// </summary>
+    /// <param name="text">A text a model wrote.</param>
+    /// <param name="known">The words of the texts it must rest on, from <see cref="WordsOf"/>.</param>
+    /// <param name="share">Between 0 and 1.</param>
+    /// <param name="notCounted">Words that count neither for nor against the text; null for none.</param>
+    /// <remarks>
+    /// The one rule both runs use to tell a text that says what its sources said from one that says
+    /// something else. It is coarse on purpose: it counts words, it does not understand them. A text
+    /// about something else fails it; one wrong word in a text about the same thing does not.
+    /// </remarks>
+    internal static bool RestsOn(string text, HashSet<string> known, double share, HashSet<string>? notCounted = null)
+    {
+        var words = KnowledgeSearch.WordsOf(text);
+        if (notCounted is not null)
+        {
+            words.ExceptWith(notCounted);
+        }
+
+        return words.Count > 0 && words.Count(known.Contains) >= words.Count * share;
     }
 
     // An opening or closing tag of one of the blocks of either run, in any case, with or without spaces

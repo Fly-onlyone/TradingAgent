@@ -31,6 +31,16 @@ public sealed record Memory(
     string? ReplacedBy = null,
     long? SeenAt = null);
 
+/// <summary>Who changes the text of a memory, for <see cref="MemoryRepository.Update"/>.</summary>
+public enum MemoryEditor
+{
+    /// <summary>The user, on the Memory page. The memory becomes the user's own (origin <c>user</c>).</summary>
+    User,
+
+    /// <summary>The app itself. The memory keeps the origin it has.</summary>
+    App,
+}
+
 /// <summary>The agent's memories: what it keeps between conversations.</summary>
 /// <remarks>
 /// <see cref="Add"/>, <see cref="AddReplacing"/> and <see cref="Update"/> are the only ways a text
@@ -152,17 +162,43 @@ public sealed class MemoryRepository(Database database, TimeProvider time)
         return memory;
     }
 
-    /// <summary>Changes a memory. A trigger drops its embedding, so that it is made again from the new text.</summary>
+    /// <summary>
+    /// Changes a memory in use. False when there is no such memory, or another memory replaced it
+    /// meanwhile; nothing was written then. A trigger drops its embedding, so that it is made again
+    /// from the new text.
+    /// </summary>
+    /// <param name="id">The memory.</param>
+    /// <param name="category">One of <see cref="Categories"/>; anything else becomes <see cref="DefaultCategory"/>.</param>
+    /// <param name="content">The new text.</param>
+    /// <param name="editor">Who changes it. There is no default: the caller says whether the text is the user's now.</param>
     /// <exception cref="MemoryRefusedException">The text may not be stored; the message says why.</exception>
-    public bool Update(string id, string category, string content)
+    /// <remarks>
+    /// <para>
+    /// A memory the user edits becomes the user's: its origin is set to <see cref="MemoryOrigin.User"/>.
+    /// The text is now what the user wrote, word for word, so the Memory page says "written by you"
+    /// and a consolidation never replaces it. Only <see cref="MemoryEditor.User"/> does that. An edit
+    /// the app makes keeps the origin: text the app wrote must not pass for the user's.
+    /// </para>
+    /// <para>
+    /// A replaced memory is not changed. An edit that was typed before a merge and saved after it
+    /// would land on a row that is out of use: the user would see it saved, and the agent would never
+    /// read it.
+    /// </para>
+    /// </remarks>
+    public bool Update(string id, string category, string content, MemoryEditor editor)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(content);
         Guard(content);
         return database.Execute(
-            "UPDATE agent_memories SET category = $category, content = $content, updated_at = $now WHERE id = $id;",
+            """
+            UPDATE agent_memories
+            SET category = $category, content = $content, updated_at = $now, origin = coalesce($origin, origin)
+            WHERE id = $id AND replaced_at IS NULL;
+            """,
             ("$id", id),
             ("$category", Normalize(category)),
             ("$content", Cut(content)),
+            ("$origin", editor == MemoryEditor.User ? MemoryWire.Name(MemoryOrigin.User) : null),
             ("$now", time.GetUtcNow().ToUnixTimeMilliseconds())) > 0;
     }
 
