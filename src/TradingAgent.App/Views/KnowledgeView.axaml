@@ -65,7 +65,15 @@
                    AutomationProperties.Name="Embedding address" />
           <TextBox c:Field.Label="Model (optional)" Text="{Binding Model}" PlaceholderText="The provider's usual model"
                    AutomationProperties.Name="Embedding model" />
-          <Button Classes="outlined" HorizontalAlignment="Left" Content="Embed now" Command="{Binding IndexNowCommand}" />
+          <ComboBox HorizontalAlignment="Stretch" c:Field.Label="Models the server offers" ItemsSource="{Binding FoundModels}"
+                    SelectedItem="{Binding PickedModel}" IsVisible="{Binding HasFoundModels}"
+                    AutomationProperties.Name="Models found" />
+          <TextBlock Classes="caption secondary" TextWrapping="Wrap" Text="{Binding ModelsLine}" IsVisible="{Binding CanFindModels}"
+                     AutomationProperties.Name="Models line" />
+          <StackPanel Orientation="Horizontal" Spacing="8">
+            <Button Classes="outlined" Content="Embed now" Command="{Binding IndexNowCommand}" />
+            <Button Classes="outlined" Content="Find models" Command="{Binding FindModelsCommand}" IsVisible="{Binding CanFindModels}" />
+          </StackPanel>
           <SelectableTextBlock Classes="caption secondary" TextWrapping="Wrap" Text="{Binding Status}" />
         </StackPanel>
       </c:Card>

@@ -209,9 +209,14 @@ of the reply is logged, only counts.
   OR (`FtsQuery.From`), so nothing typed is read as query syntax. The score is `r / (1 + r)`, where
   `r` is the `bm25` score of FTS5 with its sign turned.
 - **By meaning**: embeddings, when the user chose a provider on the Knowledge page. Ollama and
-  LM Studio on this computer, OpenAI, or any server that speaks the OpenAI embeddings API. The score
-  is the cosine similarity, and below 0.25 an item is no match. None by default: then the search
-  uses words only, and says so.
+  LM Studio and llama.cpp servers (Hugging Face's Llama app, default address port 9931; a plain
+  `llama-server` uses 8080) on this computer, OpenAI, or any server that speaks the OpenAI embeddings
+  API. The score is the cosine similarity, and below 0.25 an item is no match. None by default: then
+  the search uses words only, and says so.
+- **The models a local server offers**: for Ollama, LM Studio, llama and custom the page asks the server
+  (`EmbeddingModelProbe`, `GET {address}/models`, 3 seconds, no key, no redirect) and offers the ids
+  it finds. A provider with no usual model (llama, custom) takes the model of a server that offers
+  only one. The model can still be typed.
 
 A memory whose time is up, or that another memory replaced, is found by neither way
 (`KnowledgeKind.FilterSql`).

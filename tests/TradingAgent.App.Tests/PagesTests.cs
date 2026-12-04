@@ -30,6 +30,7 @@ internal sealed class PagesHarness : IDisposable
         Tasks = new AgentTaskRepository(database, TimeProvider.System);
         Index = new KnowledgeIndex(database, TimeProvider.System);
         Embedders = new EmbedderResolver(Agent.Settings, new NoSecrets(), new HttpClient(new Refusing()));
+        Probe = new EmbeddingModelProbe(new HttpClient(ModelServer));
         Indexer = new EmbeddingIndexer(Index, Embedders, Agent.Settings, NullLogger<EmbeddingIndexer>.Instance);
         Search = new KnowledgeSearch(Index, Embedders, TimeProvider.System, NullLogger<KnowledgeSearch>.Instance);
         var notifications = new NotificationService(database, Agent.Settings, new NoToasts(), TimeProvider.System, NullLogger<NotificationService>.Instance);
@@ -55,6 +56,10 @@ internal sealed class PagesHarness : IDisposable
     public EmbedderResolver Embedders { get; }
 
     public EmbeddingIndexer Indexer { get; }
+
+    public ModelServerStub ModelServer { get; } = new();
+
+    public EmbeddingModelProbe Probe { get; }
 
     public KnowledgeSearch Search { get; }
 
@@ -592,7 +597,7 @@ public sealed class PagesTests : IDisposable
     {
         _pages.Memories.Add("general", "The user asked about breakout trades.", MemoryOrigin.AgentChat);
         _pages.Strategies.Save(new StrategyDraft("Range breakout", "Buy the breakout."));
-        var page = new KnowledgeViewModel(_pages.Search, _pages.Index, _pages.Embedders, _pages.Indexer, _pages.Agent.Settings, action => action());
+        var page = new KnowledgeViewModel(_pages.Search, _pages.Index, _pages.Embedders, _pages.Indexer, _pages.Probe, _pages.Agent.Settings, action => action());
         Assert.Equal("none", page.Provider);
         Assert.Contains("Strategy: 1", page.Status, StringComparison.Ordinal);
         Assert.Contains("Memory: 1", page.Status, StringComparison.Ordinal);

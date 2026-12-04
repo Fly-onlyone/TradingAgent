@@ -21,7 +21,7 @@ public sealed class AutomationNamesTests
             "This task may trade", "Ask me before placing an order");
         Check(new StrategiesView(), "The agent trades by this strategy", "Rating", "Rating notes", "Strategy to import", "New strategy name",
             "New strategy description", "New strategy rules");
-        Check(new KnowledgeView(), "Search knowledge", "Embedding provider", "Embedding address", "Embedding model");
+        Check(new KnowledgeView(), "Search knowledge", "Embedding provider", "Embedding address", "Embedding model", "Models found", "Models line");
         Check(new MemoryView(), "Search memories", "Category filter", "Category", "Memory text", "Pin or unpin the memory");
         Check(new NewsView(), "Search news", "Source name", "Feed address");
         Check(new SettingsView(), "Emergency stop", "Provider", "Sign-in", "Model", "Effort", "Largest position", "Default stop-loss",
@@ -38,7 +38,7 @@ public sealed class AutomationNamesTests
     {
         Words(new TasksView(), "Save", "Delete");
         Words(new StrategiesView(), "Save rating", "Delete strategy", "Have the agent read it", "Look for strategies now", "Add strategy");
-        Words(new KnowledgeView(), "Embed now");
+        Words(new KnowledgeView(), "Embed now", "Find models");
         Words(new MemoryView(), "Add as new", "Save changes", "Delete", "Pin or unpin the memory", "Restore");
         Words(new NewsView(), "Refresh", "Add source");
         Words(new SettingsView(), "Switch to live trading…", "Switch to demo trading", "Yes, switch to live trading", "Stay in demo", "Send a test email");
