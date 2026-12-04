@@ -8,8 +8,9 @@ tags: [desktop, data]
 > `src/TradingAgent.Data/Migrations/`: `0001_initial.sql` (everything), `0002_agent_core.sql`
 > (run state of replies and tool calls, the provider transcript),
 > `0003_memory_origin_and_search.sql` (who wrote what, and the search changes below),
-> `0004_chat_search.sql` (the search index of past conversations) and `0005_memory_autosave.sql`
-> (two columns for automatic memory saving).
+> `0004_chat_search.sql` (the search index of past conversations), `0005_memory_autosave.sql`
+> (two columns for automatic memory saving) and `0006_memory_provider.sql` (the ledger of the local
+> memory service).
 
 ## Conventions
 
@@ -117,6 +118,16 @@ Two columns, added by script 5 ([[Knowledge and Search]]):
   messages, their `chat_search` rows and their index entries with it, one cascade after the other.
   Script 4 filled the table from the messages that were there. The agent reads it through
   `ChatSearchRepository`; see [[Knowledge and Search]].
+
+## The ledger of the memory service
+
+One table, added by script 6 ([[Memory Service Sidecar]]): `memory_provider_items`, keyed by
+`(provider, kind, item_id)`. For each item of the app that was copied into the local memory service it
+holds the service's ids (`provider_ids`, a JSON list), a `hash` of what was sent (text, origin, trust;
+empty while the stored ids are not confirmed as the item's present text, so the item counts as changed)
+and `synced_at`. `kind` is one of the names of the `vectors` table. There is deliberately no foreign key
+to the item: the row must outlive a deleted item, or the service could never be told to remove its copy.
+Deleting a kind of data on the Admin page leaves its ledger rows; the feeder reads them as removals.
 
 ## Migrations
 

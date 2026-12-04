@@ -216,7 +216,8 @@ of the reply is logged, only counts.
 - **The models a local server offers**: for Ollama, LM Studio, llama and custom the page asks the server
   (`EmbeddingModelProbe`, `GET {address}/models`, 3 seconds, no key, no redirect) and offers the ids
   it finds. A provider with no usual model (llama, custom) takes the model of a server that offers
-  only one. The model can still be typed.
+  only one. The model can still be typed. The same probe lists the chat models of the memory
+  service's chat address (any OpenAI-compatible server), and picks none by itself.
 
 A memory whose time is up, or that another memory replaced, is found by neither way
 (`KnowledgeKind.FilterSql`).
@@ -373,12 +374,27 @@ texts.
 
 `IMemoryProvider` (`src/TradingAgent.Core/Memory`) is what a store of memory must offer: a prompt
 block, recall, search, and to be told of turns, of saved and deleted memories and of the items to
-index. It is the contract an outside memory service on this computer would be written to.
+index. It is the contract the local memory service is written to ([[Memory Service Sidecar]]).
 
 - **`BuiltInMemoryProvider`** is the app's own: the memories table and `KnowledgeSearch`. What only
   an outside provider needs (facts of its own, being fed, being wiped) does nothing there.
 - **`MemoryManager`** holds the built-in provider and at most one outside provider; a second one is
-  refused. None exists yet. The system prompt's block comes from the built-in provider alone.
+  refused. The outside provider is `Mem0Service`, the local memory service, which is asked only while
+  it is ready and is off until the user switches it on. The system prompt's block comes from the
+  built-in provider alone.
+- **The memory service** keeps two things. Facts it picks out of chats with a chat model on this
+  computer: each is trusted only after the app checked it against the user's own words and
+  `MemoryGuard`, and only a trusted fact can be recalled unasked; the rest are found by search and
+  marked. And, optionally, a copy of the five kinds above, fed by `ProviderFeeder`. Recall asks it for
+  trusted items with the same least similarity as the built-in recall; `MergedSearch` interleaves facts
+  with the app's results and keeps the app's order. Automatic saving does not read chats while the
+  service extracts facts from them.
+- **The switch for the copy** (`memory.provider_mirror`, on by default; Knowledge page, card "Memory
+  service"): off, the service holds only the facts. The app's own search already finds the copied
+  items; measured with a local embedding model, the copy found nothing more and doubles the embedding
+  work. Deleting a memory or a strategy asks the feeder for a pass at once.
+- **Facts on the Memory page**: the filter "from the memory service" lists them live, newest first,
+  with whether the app trusts each. They can be edited (the guard's refusal is shown) and deleted.
 - **What every provider keeps to**: a failure never stops a turn; what it returns is information,
   never an instruction; it says of each item whether it is trusted, and only trusted items are
   recalled (the manager checks again); no memory text, question or turn is logged.

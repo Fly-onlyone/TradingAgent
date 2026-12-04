@@ -3,6 +3,7 @@ using System.Globalization;
 using TradingAgent.Agent.Memory;
 using TradingAgent.Core;
 using TradingAgent.Core.Memory;
+using TradingAgent.Core.Settings;
 using TradingAgent.Data;
 using TradingAgent.Data.Admin;
 using TradingAgent.Data.Knowledge;
@@ -157,7 +158,14 @@ internal sealed class FeedingFakeProvider(IMemoryProviderLedger ledger, string n
 
     public Task<bool> DeleteFactAsync(string id, CancellationToken cancellationToken) => Task.FromResult(false);
 
-    public Task WipeAsync(string? kind, CancellationToken cancellationToken) => Task.CompletedTask;
+    /// <summary>How often everything of a kind, facts included, was wiped. The feeder never does.</summary>
+    public int WipeCalls { get; private set; }
+
+    public Task WipeAsync(string? kind, CancellationToken cancellationToken)
+    {
+        WipeCalls++;
+        return Task.CompletedTask;
+    }
 }
 
 public sealed class ProviderFeederTests : IDisposable
@@ -472,9 +480,61 @@ public sealed class ProviderFeederTests : IDisposable
     }
 
     [Fact]
+    public async Task With_the_mirror_off_nothing_is_added_and_everything_mirrored_is_removed_and_on_again_feeds()
+    {
+        var memory = _harness.Memories.Add("preference", "The user never uses more than 2x leverage.", MemoryOrigin.User);
+        Lesson("l00000000000000000000001", "Entered before the retest.");
+        News(2);
+        await _feeder.RunOnceAsync(Ct);
+        Assert.Equal(4, _provider.Held.Count);
+
+        _harness.Settings.SetValue(SettingKeys.MemoryProviderMirror, false);
+        // A new memory while it is off is not sent.
+        _harness.Memories.Add("preference", "The user trades only in the morning.", MemoryOrigin.User);
+        var off = await _feeder.RunOnceAsync(Ct);
+
+        Assert.Empty(_provider.Held);
+        Assert.Empty(_ledger.List(Kit, KnowledgeKinds.Memory));
+        Assert.Empty(_ledger.List(Kit, KnowledgeKinds.News));
+        Assert.All(off.Kinds, kind => Assert.Equal(new KindProgress(kind.Kind, 0, 0, 0), kind));
+        Assert.Equal(4, _provider.Removed.Count);
+        Assert.Equal(0, _provider.WipeCalls);
+
+        _harness.Settings.SetValue(SettingKeys.MemoryProviderMirror, true);
+        var on = await _feeder.RunOnceAsync(Ct);
+
+        Assert.Equal(5, _provider.Held.Count);
+        Assert.Equal(2, on.Kinds[0].Mirrored);
+        Assert.Contains(_provider.Held, item => item.Id == memory.Id);
+    }
+
+    [Fact]
+    public async Task Switching_the_mirror_wakes_a_pass_and_never_touches_the_facts()
+    {
+        _harness.Memories.Add("preference", "The user never uses more than 2x leverage.", MemoryOrigin.User);
+        await _feeder.RunOnceAsync(Ct);
+        await _feeder.StartAsync(Ct);
+        try
+        {
+            await WaitFor(() => _feeder.Progress.LastPass is not null);
+            _harness.Settings.SetValue(SettingKeys.MemoryProviderMirror, false);
+
+            await WaitFor(() => _provider.Held.Count == 0);
+        }
+        finally
+        {
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            await _feeder.StopAsync(deadline.Token);
+        }
+
+        // Facts have no ledger row: the feeder removes by the ledger only and never wipes.
+        Assert.Equal(0, _provider.WipeCalls);
+    }
+
+    [Fact]
     public async Task Without_an_outside_provider_nothing_runs()
     {
-        using var feeder = new ProviderFeeder(null, null, _ledger, _harness.Index, _harness.Indexer, _harness.Clock, _log);
+        using var feeder = new ProviderFeeder(null, null, _ledger, _harness.Index, _harness.Indexer, _harness.Settings, _harness.Clock, _log);
         _harness.Memories.Add("preference", "The user never uses more than 2x leverage.", MemoryOrigin.User);
 
         await feeder.StartAsync(Ct);
@@ -510,7 +570,7 @@ public sealed class ProviderFeederTests : IDisposable
     }
 
     private ProviderFeeder NewFeeder(FeedingFakeProvider provider) =>
-        new(provider, provider, new SqliteMemoryProviderLedger(_harness.Database, _harness.Clock), _harness.Index, _harness.Indexer, _harness.Clock, _log);
+        new(provider, provider, new SqliteMemoryProviderLedger(_harness.Database, _harness.Clock), _harness.Index, _harness.Indexer, _harness.Settings, _harness.Clock, _log);
 
     private void Strategy(string id, string name, string origin) =>
         _harness.Database.Execute(

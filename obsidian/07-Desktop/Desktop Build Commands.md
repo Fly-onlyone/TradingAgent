@@ -16,6 +16,9 @@ tags: [desktop, operations]
 | Format | `dotnet format TradingAgent.slnx` |
 | Format check as CI does | `dotnet format TradingAgent.slnx --verify-no-changes` |
 | Publish (Native AOT) | `dotnet publish src/TradingAgent.App/TradingAgent.App.csproj -c Release -r win-x64 -o publish` |
+| Memory kit for a Debug run and its live tests | `pwsh build/memory-kit/setup-dev.ps1` |
+| Memory kit into a published build | `pwsh build/memory-kit/bundle.ps1 -OutputDirectory publish/memory-kit -NodeExe publish/atk/node/node.exe` |
+| Memory kit tests | in `build/memory-kit`: `.node\node.exe --test --test-concurrency=1 test/kit.test.mjs` |
 
 ## What it does
 
@@ -28,6 +31,10 @@ tags: [desktop, operations]
 
 ## Gotchas
 
+- A Debug run has the memory service only after `setup-dev.ps1`: it needs PowerShell 7, downloads the
+  pinned Node into `build/memory-kit/.node` and the prebuilt `better-sqlite3` module, and refuses both
+  unless their SHA-256 matches the pins. Without it the Knowledge page says the kit was not found.
+  The live tests need it too ([[Memory Service Sidecar]]).
 - Open `TradingAgent.slnx` in Rider as a **solution**. Opened as a folder, Rider does not analyze C#.
 - Publishing needs the Visual Studio C++ build tools (the Native AOT linker).
 - More traps: [[Desktop Build Gotchas]].

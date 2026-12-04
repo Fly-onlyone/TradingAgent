@@ -38,14 +38,14 @@ namespace TradingAgent.Agent.Memory.Mem0;
 /// with a sentence fit to show.
 /// </para>
 /// </remarks>
-public sealed partial class Mem0Service : IBackgroundService, IMemoryProvider, IChatFactExtraction, IProviderFeeding, IMemoryServicePause
+public sealed partial class Mem0Service : IBackgroundService, IMemoryService, IChatFactExtraction, IProviderFeeding, IMemoryServicePause
 {
     public const string ProviderName = "mem0";
 
     public const string SwitchedOff = "The memory service is switched off.";
 
     public const string NoLocalEmbedder =
-        "The memory service needs an embedding model on this computer. In Settings, choose Ollama, LM Studio, Llama or a custom address on this computer for search by meaning.";
+        "The memory service needs an embedding model on this computer. On the Knowledge page, under Search by meaning, choose Ollama, LM Studio, Llama or a custom address on this computer.";
 
     public const string NoEmbeddingModel = "The memory service needs the address and the model of an embedding server, and the settings for search by meaning do not name both.";
 
@@ -536,7 +536,9 @@ public sealed partial class Mem0Service : IBackgroundService, IMemoryProvider, I
             {
                 if (Text(item, "id") is { } id && Text(item, "text") is { } text)
                 {
-                    facts.Add(new ProviderFact(id, text, UnixMilliseconds(Text(item, "updated_at") ?? Text(item, "created_at"))));
+                    // Only an explicit true counts, as in a search result.
+                    var trusted = item.TryGetProperty("trusted", out var mark) && mark.ValueKind == JsonValueKind.True;
+                    facts.Add(new ProviderFact(id, text, UnixMilliseconds(Text(item, "updated_at") ?? Text(item, "created_at")), trusted));
                 }
             }
         }

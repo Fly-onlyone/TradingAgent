@@ -3,6 +3,7 @@ using Microsoft.Extensions.Logging;
 using TradingAgent.Agent.Knowledge;
 using TradingAgent.Core.Hosting;
 using TradingAgent.Core.Memory;
+using TradingAgent.Core.Settings;
 using TradingAgent.Data.Knowledge;
 
 namespace TradingAgent.Agent.Memory;
@@ -51,7 +52,7 @@ public sealed record FeedProgress(IReadOnlyList<KindProgress> Kinds, DateTimeOff
 /// Nothing here logs the text of an item: kinds, counts and the type of a failure only.
 /// </para>
 /// </remarks>
-public sealed partial class ProviderFeeder : IBackgroundService, IDisposable
+public sealed partial class ProviderFeeder : IBackgroundService, IMemoryMirror, IDisposable
 {
     /// <summary>How many of the newest news articles are mirrored. An older one is removed from the provider.</summary>
     /// <remarks>
@@ -95,6 +96,7 @@ public sealed partial class ProviderFeeder : IBackgroundService, IDisposable
     private readonly IMemoryProviderLedger _ledger;
     private readonly KnowledgeIndex _index;
     private readonly EmbeddingIndexer? _indexer;
+    private readonly ISettingsStore _settings;
     private readonly TimeProvider _time;
     private readonly ILogger<ProviderFeeder> _logger;
     private readonly SemaphoreSlim _wake = new(0, 1);
@@ -111,6 +113,7 @@ public sealed partial class ProviderFeeder : IBackgroundService, IDisposable
     /// <param name="ledger">What the provider holds of the app's items.</param>
     /// <param name="index">Reads the app's items with the text the search indexes.</param>
     /// <param name="indexer">Its <see cref="EmbeddingIndexer.Requested"/> wakes the feeder whenever something is saved; null in tests.</param>
+    /// <param name="settings">Says whether the app's items are mirrored at all (<see cref="SettingKeys.MemoryProviderMirror"/>), and wakes a pass when that changes.</param>
     /// <param name="time">Clock for the time of the last pass and the waits.</param>
     /// <param name="logger">Receives kinds, counts and failure types. Never text.</param>
     public ProviderFeeder(
@@ -119,11 +122,13 @@ public sealed partial class ProviderFeeder : IBackgroundService, IDisposable
         IMemoryProviderLedger ledger,
         KnowledgeIndex index,
         EmbeddingIndexer? indexer,
+        ISettingsStore settings,
         TimeProvider time,
         ILogger<ProviderFeeder> logger)
     {
         ArgumentNullException.ThrowIfNull(ledger);
         ArgumentNullException.ThrowIfNull(index);
+        ArgumentNullException.ThrowIfNull(settings);
         ArgumentNullException.ThrowIfNull(time);
         ArgumentNullException.ThrowIfNull(logger);
         _provider = provider;
@@ -131,6 +136,7 @@ public sealed partial class ProviderFeeder : IBackgroundService, IDisposable
         _ledger = ledger;
         _index = index;
         _indexer = indexer;
+        _settings = settings;
         _time = time;
         _logger = logger;
         if (feeding is not null)
@@ -157,6 +163,7 @@ public sealed partial class ProviderFeeder : IBackgroundService, IDisposable
 
         _stop = CancellationTokenSource.CreateLinkedTokenSource(stopping);
         _provider.StatusChanged += OnStatusChanged;
+        _settings.Changed += OnSettingChanged;
         if (_indexer is not null)
         {
             _indexer.Requested += OnRequested;
@@ -180,6 +187,8 @@ public sealed partial class ProviderFeeder : IBackgroundService, IDisposable
         {
             _provider.StatusChanged -= OnStatusChanged;
         }
+
+        _settings.Changed -= OnSettingChanged;
 
         if (_indexer is not null)
         {
@@ -320,7 +329,11 @@ public sealed partial class ProviderFeeder : IBackgroundService, IDisposable
     /// <summary>Brings one kind of the provider in line with the app's table.</summary>
     private async Task<KindProgress> MirrorAsync(Pass pass, KnowledgeKind kind, CancellationToken cancellationToken)
     {
-        var items = _index.InUse(kind, kind.Name == KnowledgeKinds.News ? NewsCap : -1);
+        // Mirror off: the app wants nothing in the provider, so every row of the ledger is a removal and
+        // nothing is added. Only the facts the provider extracted from chats are left in it.
+        var items = _settings.GetValue(SettingKeys.MemoryProviderMirror)
+            ? _index.InUse(kind, kind.Name == KnowledgeKinds.News ? NewsCap : -1)
+            : [];
         var rows = _ledger.List(pass.Name, kind.Name).ToDictionary(row => row.ItemId, StringComparer.Ordinal);
         var wanted = new HashSet<string>(items.Select(item => item.Id), StringComparer.Ordinal);
         int mirrored = 0, toDo = 0, failed = 0;
@@ -446,6 +459,14 @@ public sealed partial class ProviderFeeder : IBackgroundService, IDisposable
     }
 
     private void OnRequested(object? sender, EventArgs e) => Wake();
+
+    private void OnSettingChanged(object? sender, SettingChangedEventArgs e)
+    {
+        if (e.Key == SettingKeys.MemoryProviderMirror.Name)
+        {
+            Wake();
+        }
+    }
 
     private async Task LoopAsync(CancellationToken cancellationToken)
     {

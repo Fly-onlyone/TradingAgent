@@ -205,6 +205,8 @@ internal sealed partial class StrategiesViewModel : PageViewModel
         if (Selected is { } item)
         {
             _strategies.Delete(item.Source.Id);
+            // Also wakes the feeder: the copy in the memory service goes at once, not after ten minutes.
+            _indexer.Request();
             Selected = null;
             Details = string.Empty;
             Reload();

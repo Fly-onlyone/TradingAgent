@@ -13,6 +13,10 @@ tags: [desktop, data]
 - `logs\app.jsonl` — rolling JSON-lines log, 10 MB × 5 files.
 - `trade-kit\` — the home folder the OKX trade kit is given, see [[Trade Kit Sidecar]]. Created when
   the kit is first started. It never holds the key.
+- `memory-kit\` — the folder of the local memory service ([[Memory Service Sidecar]]), the only place
+  the kit writes: `store\` (`vectors.db`, `vectors_entities.db`, `state.json`), `mem0\config.json` and
+  `home\`, the home folder it is given. Created when the kit is first started. A backup holds the four
+  files of `store\` and `mem0\` ([[Admin and Backup]]); it never holds a key, because the kit gets none.
 - `claude-code\` — the folder Claude Code is started in, see [[Claude Code Runtime]]. Holds a
   `runs\` folder per run in progress, deleted when the run ends.
 - Paths come from `AppPaths` in `src/TradingAgent.Core/AppPaths.cs`.

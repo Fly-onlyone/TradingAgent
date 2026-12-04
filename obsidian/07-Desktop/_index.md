@@ -35,6 +35,7 @@ in November 2026. The other zones of this vault describe that previous app and a
 - [[Agent Runs]]
 - [[Exchange and Risk]]
 - [[Trade Kit Sidecar]]
+- [[Memory Service Sidecar]]
 - [[Risk Gate]]
 - [[Order Mirror]]
 - [[Claude Code Runtime]]

@@ -32,7 +32,7 @@ public sealed class KnowledgeModelsTests : IDisposable
     public void Dispose() => _pages.Dispose();
 
     private KnowledgeViewModel Page() =>
-        new(_pages.Search, _pages.Index, _pages.Embedders, _pages.Indexer, _pages.Probe, _pages.Agent.Settings, action => action())
+        new(_pages.Search, _pages.Index, _pages.Embedders, _pages.Indexer, _pages.Probe, _pages.Agent.Settings, _pages.Service, _pages.Mirror, action => action())
         {
             TypingDelay = TimeSpan.Zero,
         };

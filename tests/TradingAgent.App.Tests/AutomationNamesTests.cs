@@ -21,8 +21,11 @@ public sealed class AutomationNamesTests
             "This task may trade", "Ask me before placing an order");
         Check(new StrategiesView(), "The agent trades by this strategy", "Rating", "Rating notes", "Strategy to import", "New strategy name",
             "New strategy description", "New strategy rules");
-        Check(new KnowledgeView(), "Search knowledge", "Embedding provider", "Embedding address", "Embedding model", "Models found", "Models line");
-        Check(new MemoryView(), "Search memories", "Category filter", "Category", "Memory text", "Pin or unpin the memory");
+        Check(new KnowledgeView(), "Search knowledge", "Embedding provider", "Embedding address", "Embedding model", "Models found", "Models line",
+            "Use the local memory service", "Memory service status", "Chat model address", "Chat model", "Chat models found", "Chat models line",
+            "Copy the app's items into the memory service", "Copy progress", "Remove everything from the service", "Keep everything in the service");
+        Check(new MemoryView(), "Search memories", "Category filter", "Category", "Memory text", "Pin or unpin the memory", "Facts of the memory service",
+            "Fact text");
         Check(new NewsView(), "Search news", "Source name", "Feed address");
         Check(new SettingsView(), "Emergency stop", "Provider", "Sign-in", "Model", "Effort", "Largest position", "Default stop-loss",
             "Default take-profit", "Look for strategies on a schedule", "Hours between two searches", "Measure past signals on a schedule",
@@ -38,8 +41,9 @@ public sealed class AutomationNamesTests
     {
         Words(new TasksView(), "Save", "Delete");
         Words(new StrategiesView(), "Save rating", "Delete strategy", "Have the agent read it", "Look for strategies now", "Add strategy");
-        Words(new KnowledgeView(), "Embed now", "Find models");
-        Words(new MemoryView(), "Add as new", "Save changes", "Delete", "Pin or unpin the memory", "Restore");
+        Words(new KnowledgeView(), "Embed now", "Find models", "Find chat models", "Copy again now", "Remove everything from the service",
+            "Yes, remove everything");
+        Words(new MemoryView(), "Add as new", "Save changes", "Delete", "Pin or unpin the memory", "Restore", "Save fact", "Delete fact");
         Words(new NewsView(), "Refresh", "Add source");
         Words(new SettingsView(), "Switch to live trading…", "Switch to demo trading", "Yes, switch to live trading", "Stay in demo", "Send a test email");
         Words(new AdminView(), "Refresh", "Check the file", "Compact", "Restore the chosen backup…", "Delete the chosen backup", "Call off the restore",

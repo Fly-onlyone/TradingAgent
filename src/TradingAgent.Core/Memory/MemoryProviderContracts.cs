@@ -157,7 +157,8 @@ public sealed record MemoryNote(string Id, string Category, string Text, MemoryO
 /// <param name="Id">The provider's id for it.</param>
 /// <param name="Text">What it says.</param>
 /// <param name="UpdatedAt">Unix milliseconds; zero when the provider does not know.</param>
-public sealed record ProviderFact(string Id, string Text, long UpdatedAt = 0);
+/// <param name="Trusted">True once the app checked it against the user's own words; only such a fact is recalled unasked.</param>
+public sealed record ProviderFact(string Id, string Text, long UpdatedAt = 0, bool Trusted = false);
 
 /// <summary>One thing the app knows, given to a provider to index.</summary>
 /// <param name="Kind">One of <see cref="KnowledgeKinds"/>.</param>

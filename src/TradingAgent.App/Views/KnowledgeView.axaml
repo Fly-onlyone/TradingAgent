@@ -50,7 +50,9 @@
         </Grid>
       </c:Card>
 
-      <c:Card Grid.Column="1" Padding="16,16,16,24" VerticalAlignment="Top" m:Enter.Kind="Reveal" m:Enter.Delay="0.1">
+      <ScrollViewer Grid.Column="1" HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
+      <StackPanel Spacing="24" VerticalAlignment="Top">
+      <c:Card Padding="16,16,16,24" VerticalAlignment="Top" m:Enter.Kind="Reveal" m:Enter.Delay="0.1">
         <StackPanel Spacing="16">
           <StackPanel Orientation="Horizontal" Spacing="8">
             <PathIcon VerticalAlignment="Center" Foreground="{DynamicResource PrimaryBrush}" Data="{StaticResource IconPsychology}" />
@@ -77,6 +79,56 @@
           <SelectableTextBlock Classes="caption secondary" TextWrapping="Wrap" Text="{Binding Status}" />
         </StackPanel>
       </c:Card>
+
+      <c:Card Padding="16,16,16,24" VerticalAlignment="Top" m:Enter.Kind="Reveal" m:Enter.Delay="0.2">
+        <StackPanel Spacing="16">
+          <StackPanel Orientation="Horizontal" Spacing="8">
+            <PathIcon VerticalAlignment="Center" Foreground="{DynamicResource PrimaryBrush}" Data="{StaticResource IconPsychology}" />
+            <TextBlock Classes="h6" Text="Memory service" />
+          </StackPanel>
+          <ToggleSwitch IsChecked="{Binding UseMemoryService}" AutomationProperties.Name="Use the local memory service"
+                        OnContent="Use the local memory service" OffContent="Use the local memory service" />
+          <TextBlock Classes="body2" TextWrapping="Wrap" Text="{Binding ServiceStatus}" AutomationProperties.Name="Memory service status" />
+          <TextBlock Classes="caption secondary" TextWrapping="Wrap"
+                     Text="The service runs on this computer only. It uses the embedding model chosen above and, to keep facts from your chats, a chat model on this computer. It never uses an API key and never connects to another machine." />
+          <TextBox c:Field.Label="Chat model address (optional)" Text="{Binding ChatUrl}" PlaceholderText="For example http://localhost:11434/v1"
+                   AutomationProperties.Name="Chat model address" />
+          <TextBox c:Field.Label="Chat model (optional)" Text="{Binding ChatModel}" PlaceholderText="The model that picks out facts"
+                   AutomationProperties.Name="Chat model" />
+          <ComboBox HorizontalAlignment="Stretch" c:Field.Label="Chat models the server offers" ItemsSource="{Binding FoundChatModels}"
+                    SelectedItem="{Binding PickedChatModel}" IsVisible="{Binding HasFoundChatModels}"
+                    AutomationProperties.Name="Chat models found" />
+          <TextBlock Classes="caption secondary" TextWrapping="Wrap" Text="{Binding ChatModelsLine}"
+                     IsVisible="{Binding ChatModelsLine, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"
+                     AutomationProperties.Name="Chat models line" />
+          <Button Classes="outlined" HorizontalAlignment="Left" Content="Find chat models" Command="{Binding FindChatModelsCommand}" />
+          <TextBlock Classes="caption secondary" TextWrapping="Wrap"
+                     Text="Without a chat model the service keeps no facts from chats. A small local model may be too small for the extraction prompt, which is about 8,000 tokens." />
+          <ToggleSwitch IsChecked="{Binding CopyIntoService}" AutomationProperties.Name="Copy the app's items into the memory service"
+                        OnContent="Also copy memories, strategies, lessons, patterns and news into the service"
+                        OffContent="Also copy memories, strategies, lessons, patterns and news into the service" />
+          <TextBlock Classes="caption secondary" TextWrapping="Wrap"
+                     Text="The app's own search already finds these. Measured with a local embedding model, the copy found nothing more and doubles the embedding work." />
+          <StackPanel Spacing="8" IsVisible="{Binding CopyIntoService}">
+            <TextBlock Classes="caption secondary" TextWrapping="Wrap" Text="{Binding MirrorLine}" AutomationProperties.Name="Copy progress" />
+            <Button Classes="outlined" HorizontalAlignment="Left" Content="Copy again now" Command="{Binding CopyAgainCommand}" />
+          </StackPanel>
+          <Button Classes="outlined error" HorizontalAlignment="Left" Content="Remove everything from the service…"
+                  AutomationProperties.Name="Remove everything from the service" Command="{Binding AskWipeCommand}" />
+          <StackPanel Spacing="8" IsVisible="{Binding ConfirmingWipe}">
+            <TextBlock Classes="body2" TextWrapping="Wrap"
+                       Text="Everything the service holds is removed now: the facts it kept from chats and its copies of your items. Your memories, strategies and the rest of the app's data are not touched. This cannot be taken back." />
+            <StackPanel Orientation="Horizontal" Spacing="8">
+              <Button Content="No" Command="{Binding CancelWipeCommand}" AutomationProperties.Name="Keep everything in the service" />
+              <Button Classes="contained error" Content="Yes, remove everything" Command="{Binding ConfirmWipeCommand}" />
+            </StackPanel>
+          </StackPanel>
+          <TextBlock Classes="body2" TextWrapping="Wrap" Text="{Binding WipeResult}"
+                     IsVisible="{Binding WipeResult, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
+        </StackPanel>
+      </c:Card>
+      </StackPanel>
+      </ScrollViewer>
     </Grid>
   </Grid>
 </UserControl>

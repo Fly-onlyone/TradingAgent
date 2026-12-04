@@ -359,8 +359,12 @@ public sealed partial class ShellApp : Application
             provider.GetRequiredService<IMemoryProviderLedger>(),
             provider.GetRequiredService<KnowledgeIndex>(),
             provider.GetRequiredService<EmbeddingIndexer>(),
+            provider.GetRequiredService<ISettingsStore>(),
             provider.GetRequiredService<TimeProvider>(),
             provider.GetRequiredService<ILogger<ProviderFeeder>>()));
+        // The pages read the service and the copy through these.
+        services.AddSingleton<IMemoryService>(provider => provider.GetRequiredService<Mem0Service>());
+        services.AddSingleton<IMemoryMirror>(provider => provider.GetRequiredService<ProviderFeeder>());
         // The search behind search_knowledge and search_memory: the app's own, with the kit's merged in.
         services.AddSingleton<MergedSearch>();
         services.AddSingleton(provider => new BraveSearchClient(

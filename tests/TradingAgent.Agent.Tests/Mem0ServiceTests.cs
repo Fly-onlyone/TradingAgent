@@ -85,6 +85,13 @@ public sealed class Mem0ServiceTests : IAsyncDisposable
     }
 
     [Fact]
+    public void The_embedder_sentence_sends_the_user_to_the_page_that_has_the_choice()
+    {
+        Assert.Contains("Knowledge page", Mem0Service.NoLocalEmbedder, StringComparison.Ordinal);
+        Assert.DoesNotContain("Settings", Mem0Service.NoLocalEmbedder, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task A_missing_kit_is_said_and_not_tried_again_until_a_setting_changes()
     {
         _launcher.IsNotInstalled();
@@ -394,7 +401,7 @@ public sealed class Mem0ServiceTests : IAsyncDisposable
     public async Task Facts_are_listed_newest_first_as_the_kit_gives_them_and_deleted_by_id()
     {
         var kit = new FakeMemoryKit().Tool("list", _ => FakeMemoryKit.Ok(
-            """{"items":[{"id":"f2","text":"Newer.","kind":"fact","item_id":null,"origin":"provider","trusted":false,"created_at":"2026-12-01T10:00:00Z","updated_at":"2026-12-02T10:00:00Z"},{"id":"f1","text":"Older.","kind":"fact","created_at":"2026-11-01T10:00:00Z"}]}"""));
+            """{"items":[{"id":"f2","text":"Newer.","kind":"fact","item_id":null,"origin":"provider","trusted":true,"created_at":"2026-12-01T10:00:00Z","updated_at":"2026-12-02T10:00:00Z"},{"id":"f1","text":"Older.","kind":"fact","created_at":"2026-11-01T10:00:00Z"}]}"""));
         _launcher.Returns(kit);
         await StartReady();
 
@@ -404,7 +411,7 @@ public sealed class Mem0ServiceTests : IAsyncDisposable
         Assert.Equal("""{"kind":"fact","limit":500}""", Assert.Single(kit.CallsOf("list")).GetRawText());
         Assert.Equal(
             [
-                new ProviderFact("f2", "Newer.", DateTimeOffset.Parse("2026-12-02T10:00:00Z", System.Globalization.CultureInfo.InvariantCulture).ToUnixTimeMilliseconds()),
+                new ProviderFact("f2", "Newer.", DateTimeOffset.Parse("2026-12-02T10:00:00Z", System.Globalization.CultureInfo.InvariantCulture).ToUnixTimeMilliseconds(), Trusted: true),
                 new ProviderFact("f1", "Older.", DateTimeOffset.Parse("2026-11-01T10:00:00Z", System.Globalization.CultureInfo.InvariantCulture).ToUnixTimeMilliseconds()),
             ],
             facts);

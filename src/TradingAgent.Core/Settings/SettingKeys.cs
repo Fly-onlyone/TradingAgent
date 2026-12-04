@@ -119,6 +119,13 @@ public static class SettingKeys
     public static readonly SettingKey<string> MemoryProviderChatModel = new("memory.provider_chat_model", string.Empty, Json.String);
 
     /// <summary>
+    /// True copies the app's own items (memories, strategies, trade lessons, patterns, the newest news)
+    /// into the memory service, so that it finds them too. False leaves the service with the facts it
+    /// extracted from chats and removes what was copied. On by default.
+    /// </summary>
+    public static readonly SettingKey<bool> MemoryProviderMirror = new("memory.provider_mirror", true, Json.Boolean);
+
+    /// <summary>
     /// True from the moment the user deleted all memories on the Admin page until the memory service
     /// removed the facts it extracted from chats. Kept in the database, so that a service that is off or
     /// down at that moment removes them when it is next ready, also after a restart.
