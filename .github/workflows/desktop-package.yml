@@ -12,6 +12,7 @@ on:
     paths:
       - .github/workflows/desktop-package.yml
       - build/trade-kit/**
+      - build/memory-kit/**
   workflow_dispatch:
     inputs:
       version:
@@ -95,6 +96,12 @@ jobs:
       - name: Bundle the trade kit
         shell: pwsh
         run: ./build/trade-kit/bundle.ps1 -OutputDirectory publish/atk
+
+      # The memory kit (Mem0 open source) next to the app, run with the trade kit's Node. Versions and
+      # checksums are pinned in build/memory-kit.
+      - name: Bundle the memory kit
+        shell: pwsh
+        run: ./build/memory-kit/bundle.ps1 -OutputDirectory publish/memory-kit -NodeExe publish/atk/node/node.exe
 
       - name: Install vpk
         run: dotnet tool install --global vpk --version ${{ env.VPK_VERSION }}

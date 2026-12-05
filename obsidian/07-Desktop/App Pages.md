@@ -125,8 +125,8 @@ The charts cannot be scrolled and have no crosshair.
 |------------|----------------------------------------------------------------------------------------|
 | Tasks      | The tasks in a card on the left. For the chosen one: a bar of actions, four tiles (runs, success rate, next run, last run) and the form in three tabs: General, Schedule, Trading |
 | Strategies | The library on the left; the chosen strategy, "Read a strategy" and "Write one yourself" as cards |
-| Knowledge  | Search and results in one card, "Search by meaning" beside it                            |
-| Memory     | Search, a filter (a category, or "replaced") and the memories in one card, "Add or correct" beside it |
+| Knowledge  | Search and results in one card, "Search by meaning" and "Memory service" beside it, one above the other |
+| Memory     | Search, a filter (a category, "replaced", or "from the memory service") and the memories in one card, "Add or correct" beside it |
 | News       | The articles and the chosen one on the left, the sources with their switches on the right |
 
 The Memory page searches with `KnowledgeSearch` (memories only), so it finds by words, meaning, tags
@@ -139,11 +139,49 @@ pin are off there; the details of a replaced memory quote the first 80 character
 took its place, when that one still exists. The origin words are full phrases ("saved automatically
 from a chat", "saved after a closed trade", "merged from older memories").
 
+The filter value "from the memory service" replaces the view with the facts the local memory service
+keeps ([[Memory Service Sidecar]]). They are read live from the service, off the UI thread
+(`MemoryViewModel.Settled` again), newest first, and the search box filters them by words. Each row shows
+when the fact was written and a chip: "trusted" (the app checked it against the user's own words and
+`MemoryGuard`, so it can be recalled into a chat automatically) or "search only". A "search only" fact is
+one the check has not trusted yet; the service deletes it once it is 10 minutes old. When the service is not
+ready, the page shows the service's own status sentence in place of the list, and reads the list again when
+the service becomes ready. "Fact text", "Save fact" and "Delete fact" take the place of the memory form:
+saving shows the guard's refusal (or the service's sentence) in a warning and keeps the text in the form;
+deleting is one step, like deleting a memory. Adding, pinning and restoring are off there. Deleting a
+memory (here) or a strategy (on its page) calls `EmbeddingIndexer.Request()`, which wakes the feeder, so
+that the copy in the service goes at once.
+
 A memory the user has not seen (`SeenAt` empty: saved by the app, not typed) carries a "new" chip, and
 the page says "3 new since you last looked" under the header. `Activate()` fixes the new ones of the
 visit; showing them marks them seen off the UI thread (`MemoryViewModel.SeenSettled`), but they keep
 the chip until the next visit. Building the page at start-up marks nothing, and a memory hidden by the
 filter or the search stays new until it is shown.
+
+The Knowledge page's second card, "Memory service" (`KnowledgeViewModel`), is the switch and the settings
+of the local memory service ([[Memory Service Sidecar]]):
+
+- "Use the local memory service" (`memory.provider`: `mem0` or `none`), and under it the service's own
+  status sentence, kept current by `StatusChanged`.
+- Plain sentences: it runs on this computer only, with the embedding model chosen above and, for facts, a
+  chat model on this computer; it never uses an API key and never connects to another machine.
+- "Chat model address" and "Chat model", both optional, with the same lookup as the embedding fields: the
+  probe (`EmbeddingModelProbe`, run as for a custom server), "Find chat models", the list "Chat models
+  found" and a line. No model is chosen for the user. An address that is not on this computer is refused
+  by the service, in its own sentence, in the status; the page has no second check. Both fields are saved
+  a moment after the last key. The embedding fields above are saved at every key; the service itself
+  starts anew only once its settings were quiet for 2 seconds, so typing is one restart. A hint says that
+  without a chat model no facts are kept from chats, and that a small local model may be too small for
+  the extraction prompt (about 8,000 tokens).
+- "Also copy memories, strategies, lessons, patterns and news into the service" (`memory.provider_mirror`),
+  with the sentence that the app's own search already finds these and that, measured with a local
+  embedding model, the copy found nothing more and doubles the embedding work. When on: one line of the
+  feeder's progress (per kind: mirrored of total, failed if any, time of the last pass) and "Copy again
+  now", which wakes a pass.
+- "Remove everything from the service…" takes two steps: the first press only asks, "Yes, remove
+  everything" does it (`WipeAsync(null)` off the UI thread). The app's own data is not touched; with the
+  copy on, the items are copied again. The result, or the service's sentence for why it could not, is shown
+  under it.
 
 The old Tasks page had one task; this app has many, so the list is new. Its tile for the success
 rate was a ring and the one for the next run counted down; here both are figures.

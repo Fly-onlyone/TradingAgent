@@ -44,6 +44,13 @@ tags: [desktop, operations, release]
 - The install folder is `%LOCALAPPDATA%\Fly.TradingAgent\`; data is elsewhere
   ([[Desktop Data Folder]]), so an uninstall keeps it.
 - The packaging workflow also bundles the OKX trade kit into the app's folder (`build/trade-kit/bundle.ps1`; see [[Trade Kit Sidecar]]). It runs on a pull request that changes the workflow or `build/trade-kit`, so a broken bundle is caught before merge.
+- The next step bundles the memory kit (Mem0 open source) next to the app as `memory-kit\`
+  (`build/memory-kit/bundle.ps1 -OutputDirectory publish/memory-kit -NodeExe publish/atk/node/node.exe`;
+  see [[Memory Service Sidecar]]). It runs after the trade kit's bundle because it runs with that
+  bundle's Node: there is no second Node. The script installs from the lock file without install scripts,
+  checks the registry signatures, checks the prebuilt `better-sqlite3` module against the SHA-256 in
+  `build/memory-kit/better-sqlite3-win-x64.sha256` and ends with a smoke test of the bundle. The workflow
+  also runs on a pull request that changes `build/memory-kit`.
 
 ## See also
 

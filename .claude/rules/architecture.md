@@ -9,7 +9,8 @@ How the app is put together is written in the vault, under `obsidian/07-Desktop/
 - [Trade Kit Sidecar](../../obsidian/07-Desktop/Trade%20Kit%20Sidecar.md) and [Risk Gate](../../obsidian/07-Desktop/Risk%20Gate.md): the only way to the exchange
 - [Order Mirror](../../obsidian/07-Desktop/Order%20Mirror.md): how the app learns what became of an order
 - [Scheduled Tasks](../../obsidian/07-Desktop/Scheduled%20Tasks.md): runs with nobody watching
-- [Knowledge and Search](../../obsidian/07-Desktop/Knowledge%20and%20Search.md): memory, strategies, news, embeddings
+- [Knowledge and Search](../../obsidian/07-Desktop/Knowledge%20and%20Search.md): memory, recall, strategies, news, embeddings
+- [Memory Service Sidecar](../../obsidian/07-Desktop/Memory%20Service%20Sidecar.md): the optional local memory service and its kit
 - [Trades and Learning](../../obsidian/07-Desktop/Trades%20and%20Learning.md): profit and loss, lessons, patterns
 - [Admin and Backup](../../obsidian/07-Desktop/Admin%20and%20Backup.md): log, backup, restore, email
 

@@ -16,7 +16,7 @@ public sealed class SchemaTests
         string[] expected =
         [
             "agent_decisions", "agent_memories", "agent_session_messages", "agent_sessions", "agent_tasks",
-            "agent_tool_calls", "agent_transcript", "chat_search", "credibility_events", "logs", "meta", "news_article_assets", "news_articles",
+            "agent_tool_calls", "agent_transcript", "chat_search", "credibility_events", "logs", "memory_provider_items", "meta", "news_article_assets", "news_articles",
             "news_sources", "notifications", "orders", "search_chunks", "secrets", "settings", "strategies",
             "strategy_discovery_cycles", "strategy_knowledge", "trade_lessons", "trading_patterns", "vectors",
         ];
@@ -211,6 +211,36 @@ public sealed class SchemaTests
         var error = Assert.Throws<SqliteException>(() => temp.Execute($"UPDATE {table} SET {column} = {value};"));
 
         Assert.Contains("CHECK", error.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("'mem0'", "'provider_fact'", "'[]'")]
+    [InlineData("''", "'agent_memory'", "'[]'")]
+    [InlineData("'mem0'", "'agent_memory'", "'not json'")]
+    [InlineData("'mem0'", "'agent_memory'", "'{\"id\":1}'")]
+    public void The_provider_ledger_takes_the_apps_kinds_and_a_list_of_ids_only(string provider, string kind, string ids)
+    {
+        using var temp = new TempDatabase();
+
+        // The values come from the test's own data, never from input.
+        var error = Assert.Throws<SqliteException>(() => temp.Execute(
+            $"INSERT INTO memory_provider_items (provider, kind, item_id, provider_ids, synced_at) VALUES ({provider}, {kind}, 'i1', {ids}, 1);"));
+
+        Assert.Contains("CHECK", error.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void A_ledger_row_has_one_place_per_provider_kind_and_item_and_starts_unconfirmed()
+    {
+        using var temp = new TempDatabase();
+        temp.Execute("INSERT INTO memory_provider_items (provider, kind, item_id, synced_at) VALUES ('mem0', 'agent_memory', 'i1', 1);");
+        temp.Execute("INSERT INTO memory_provider_items (provider, kind, item_id, synced_at) VALUES ('other', 'agent_memory', 'i1', 1);");
+
+        var error = Assert.Throws<SqliteException>(() =>
+            temp.Execute("INSERT INTO memory_provider_items (provider, kind, item_id, synced_at) VALUES ('mem0', 'agent_memory', 'i1', 2);"));
+
+        Assert.Contains("UNIQUE", error.Message, StringComparison.Ordinal);
+        Assert.Equal("[]|", temp.Scalar<string>("SELECT provider_ids || '|' || hash FROM memory_provider_items WHERE provider = 'mem0';"));
     }
 
     [Fact]

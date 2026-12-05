@@ -13,6 +13,7 @@ public sealed class ProcessTransport : IMcpTransport
 
     private readonly Process _process;
     private readonly Task _errorPump;
+    private readonly TimeSpan _gracefulExit;
     private bool _disposed;
 
     /// <param name="process">
@@ -20,11 +21,17 @@ public sealed class ProcessTransport : IMcpTransport
     /// disposing the transport ends the process and everything it started.
     /// </param>
     /// <param name="onErrorLine">Receives each line the server writes to its error stream (its log).</param>
-    public ProcessTransport(Process process, Action<string> onErrorLine)
+    /// <param name="gracefulExit">
+    /// How long disposing waits for the server to end by itself once its input is closed, before it is
+    /// ended by force. Zero, the default, ends it at once.
+    /// </param>
+    public ProcessTransport(Process process, Action<string> onErrorLine, TimeSpan gracefulExit = default)
     {
         ArgumentNullException.ThrowIfNull(process);
         ArgumentNullException.ThrowIfNull(onErrorLine);
         _process = process;
+        _gracefulExit = gracefulExit;
+        ProcessId = process.Id;
         // The error stream must be read, or a chatty server blocks once the pipe is full.
         _errorPump = Task.Run(async () =>
         {
@@ -44,6 +51,9 @@ public sealed class ProcessTransport : IMcpTransport
             }
         });
     }
+
+    /// <summary>The id of the server's process, for the log and for tests.</summary>
+    public int ProcessId { get; }
 
     /// <summary>Environment variables a tool server is started with. Nothing else of the app's environment is passed on.</summary>
     /// <remarks>
@@ -115,6 +125,11 @@ public sealed class ProcessTransport : IMcpTransport
         }
 
         _disposed = true;
+        if (_gracefulExit > TimeSpan.Zero)
+        {
+            await EndGracefullyAsync().ConfigureAwait(false);
+        }
+
         try
         {
             if (!_process.HasExited)
@@ -132,5 +147,24 @@ public sealed class ProcessTransport : IMcpTransport
 
         await _errorPump.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
         _process.Dispose();
+    }
+
+    /// <summary>Closes the server's input, which a server reads as the end of the session, and waits for it to end.</summary>
+    private async Task EndGracefullyAsync()
+    {
+        try
+        {
+            if (_process.HasExited)
+            {
+                return;
+            }
+
+            _process.StandardInput.Close();
+            await _process.WaitForExitAsync().WaitAsync(_gracefulExit).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is IOException or InvalidOperationException or ObjectDisposedException or TimeoutException)
+        {
+            // The pipe is broken or the server is slow: it is ended by force below.
+        }
     }
 }

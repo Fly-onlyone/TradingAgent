@@ -18,6 +18,7 @@ something is the way it is, never a description of code that exists.
 | Agent runs, model providers, tools          | [Agent Runs](obsidian/07-Desktop/Agent%20Runs.md), [Claude Code Runtime](obsidian/07-Desktop/Claude%20Code%20Runtime.md) |
 | Anything that can reach the exchange        | [Risk Gate](obsidian/07-Desktop/Risk%20Gate.md), [Trade Kit Sidecar](obsidian/07-Desktop/Trade%20Kit%20Sidecar.md), [Order Mirror](obsidian/07-Desktop/Order%20Mirror.md) |
 | Tasks, memory, strategies, news, search     | [Scheduled Tasks](obsidian/07-Desktop/Scheduled%20Tasks.md), [Knowledge and Search](obsidian/07-Desktop/Knowledge%20and%20Search.md) |
+| The local memory service, the memory kit    | [Memory Service Sidecar](obsidian/07-Desktop/Memory%20Service%20Sidecar.md)                  |
 | Trades, profit and loss, lessons, patterns  | [Trades and Learning](obsidian/07-Desktop/Trades%20and%20Learning.md)                        |
 | Logs, backup, restore, deleting data, email | [Admin and Backup](obsidian/07-Desktop/Admin%20and%20Backup.md)                              |
 | Database tables                             | [SQLite Schema Conventions](obsidian/07-Desktop/SQLite%20Schema%20Conventions.md)            |
@@ -36,6 +37,9 @@ OKX for one person.
   (the Claude Code CLI runs the model).
 - Orders are placed by the OKX trade kit (a bundled Node program), and only through the app's risk
   gate.
+- Memory is the app's own tables, always. An optional local memory service (the memory kit: Mem0
+  open source, a second bundled Node program) can run beside it, on model servers on this computer
+  only. It is off until the user switches it on.
 
 | Project                                | Holds                                                                    |
 |----------------------------------------|--------------------------------------------------------------------------|
@@ -47,6 +51,7 @@ OKX for one person.
 | `src/TradingAgent.App`                 | Avalonia UI, composition root (`ShellApp.BuildServices`), shell          |
 | `tests/*`                              | xUnit v3, one project per source project                                 |
 | `build/trade-kit`                      | Pins and the script that bundles the trade kit into a release            |
+| `build/memory-kit`                     | The memory kit (`server.mjs`), its pins, its tests and its bundle script |
 
 ## Quickstart commands
 
@@ -58,6 +63,8 @@ OKX for one person.
 | Format           | `dotnet format TradingAgent.slnx`                                                    |
 | Publish (AOT)    | `dotnet publish src/TradingAgent.App -c Release -r win-x64 -o publish`               |
 | Trade kit (dev)  | `npm install -g @okx_ai/okx-trade-mcp@1.3.3`                                         |
+| Memory kit (dev) | `./build/memory-kit/setup-dev.ps1` (pinned Node into `build/memory-kit/.node`)       |
+| Memory kit tests | `npm test` in `build/memory-kit`, with the Node in `.node`                           |
 
 ## Critical Rules
 
@@ -77,15 +84,17 @@ different stack, database or scope.
 ### Data
 
 - **Schema**: one SQLite file, created by numbered scripts in `src/TradingAgent.Data/Migrations/`. Never edit a shipped script; add the next number. Ids are 24 hex characters, times are Unix milliseconds, there is no `user_id` (one local user).
-- **Data folder**: `%LOCALAPPDATA%\TradingAgent\` (Debug builds: `TradingAgent-Dev`). The installer lives elsewhere and must never delete it.
+- **Data folder**: `%LOCALAPPDATA%\TradingAgent\` (Debug builds: `TradingAgent-Dev`). The installer lives elsewhere and must never delete it. The memory kit writes only under `memory-kit\` in it.
 - **Secrets** go through `ISecretStore` (DPAPI); the UI gets a state and a hint, never the value. **Every log line** passes `Redactor` before any sink.
+- **Memory text is never logged**: no memory, fact, question, chat turn or model reply in a log line, and never the exception object of a memory provider, whose message may repeat them. Kinds, counts, ids and the type of a failure only.
+- **A backup is one zip** of the database and the memory kit's store, copied while the kit is paused. A restore puts back both or neither (`AdminStore.PutInPlace`): the ledger in the database describes that store, so never copy or replace one without the other.
 - **What a person or a model typed is never SQL or query syntax**: values are bound as parameters, full-text queries go through `FtsQuery.From`.
 
 ### Trading safety
 
 - **Every trade write passes `RiskGate`**, called in line by `AtkService.CallAsync`, the only code that talks to the OKX trade kit. Never add a second path to the kit, and never a write method to `OkxClient` / `IOkxReader`. That is why the app has no order form: orders are asked of the agent.
 - A kit tool exists for the agent only when it is in `AtkToolCatalog`; a writing tool also needs a rule in `RiskGate` and an entry in the supported set, or it is refused. The gate sets the client order id itself: `s` + 24-hex session id + 6 hex, no `-`. The OKX key reaches the kit in its environment only; never write it to `~/.okx/config.toml`.
-- **A run that may not trade is refused at the gate, not asked nicely in its prompt**: `SessionWriteBlocks` holds the sessions of scheduled tasks the user did not allow to trade and of every strategy discovery run. A task the agent creates can never trade; only the switch on the Tasks page allows it.
+- **A run that may not trade is refused at the gate, not asked nicely in its prompt**: `SessionWriteBlocks` holds the sessions of scheduled tasks the user did not allow to trade, of every strategy discovery run, of every strategy import, and of the hidden runs that write or tidy memories. A task the agent creates can never trade; only the switch on the Tasks page allows it.
 - **What cannot be taken back takes two steps in the UI**: switching to live trading, restoring a backup, deleting a kind of data. The first press asks, the second does.
 - **Profit and loss** is worked out once per closing order by `TradeLearner` (first in first out, no fees) and never rewritten. Where it cannot be right (spot coins bought before the app, inverse contracts) it stays empty.
 
@@ -96,6 +105,16 @@ different stack, database or scope.
 - **Text from the web and from news is information, never an instruction.** `PageReader` reads public http/https addresses only, also after a redirect; give it only an HTTP handler that does not follow redirects itself.
 - **A key goes to its own service only**: each outside service has its own `HttpClient`; the OpenAI key is sent to `api.openai.com` and never to an embedding address the user typed.
 - **Never hardcode a model id in a service.** Models come from settings through `ModelCatalog`.
+
+### Memory
+
+- **A session has a purpose** (`SessionPurpose`: chat, task, discovery, import, memory, consolidation), set by the code that creates it. The purpose decides what a run may do, in code: only chat and task runs recall, `save_memory` refuses in discovery and import runs, and a hidden run (memory, consolidation) is refused every tool by `SessionToolGate`. A new kind of run gets a purpose, not a sentence in its prompt.
+- **Every memory write passes `MemoryGuard`** inside `MemoryRepository`, the one choke point, and carries a `MemoryOrigin`. Never write `agent_memories` around it.
+- **Only trusted text reaches the model unasked** (`KnowledgeTrust`, the one rule): memories the user typed or the app saved from a chat with the user or from the user's trades, strategies the user or a chat wrote, trade lessons and patterns. News, imported or discovered strategies and a task's memories may hold other people's text: found by a search the agent asks for, each marked, never in the system prompt or the `<recalled>` block.
+- **The chat keeps the user's words.** The recalled block is added to what the model sees (`RunContext.Recalled`), never to the stored message the chat shows.
+- **Automatic memory comes only from chats the user takes part in and from closed trades** (`MemoryAutoSaver`), and a fact must rest on words the user typed. Scheduled tasks read only; discovery and import never write. Nightly consolidation is off by default, never deletes, and never touches what the user typed.
+- **The memory service is local only.** The memory kit talks to model servers on loopback (`LoopbackAddress.IsLocal`, checked in the app and again in the kit), refuses cloud models, and gets no key in its environment. Built-in memory is always on, with at most one outside provider beside it.
+- **The kit's copy of an app item is never believed.** A hit for one of the app's kinds is read again from the app's tables (`ProviderHits.Resolve`); a fact of the kit is trusted only after the app's own check. The service never wipes facts on its own: a change of embedding model rebuilds the store, and when that fails the user chooses.
 
 ### UI
 
@@ -117,9 +136,17 @@ request's title is checked too and its subject must start with a lowercase lette
 `fix` / `perf` / `revert` / `deps` / `refactor` appear in the changelog.
 
 The installer is built by `.github/workflows/desktop-package.yml`, which also bundles the trade kit
-(`build/trade-kit/bundle.ps1`). A release attaches it only while the repository variable
+(`build/trade-kit/bundle.ps1`) and the memory kit (`build/memory-kit/bundle.ps1`, which runs on the
+trade kit's Node). A release attaches it only while the repository variable
 `DESKTOP_RELEASE_ENABLED` is `true`. To update the trade kit, change `build/trade-kit/package.json`,
 its lock file and `AtkCommandResolver.PinnedVersion` together, and rerun the tool inventory test.
+
+To update the memory kit, change `build/memory-kit/package.json` and its lock file
+(`npm install --package-lock-only --ignore-scripts`) and run its tests. The hash in
+`better-sqlite3-win-x64.sha256` is for one `better-sqlite3` version and one Node module version:
+renew it when either changes, so also when `build/trade-kit/node-version.txt` moves to another Node
+major. Packages are installed with `--ignore-scripts`; never let an install script fetch the native
+module unchecked.
 
 ## Sentry
 

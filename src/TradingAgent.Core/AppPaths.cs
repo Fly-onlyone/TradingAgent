@@ -38,6 +38,12 @@ public sealed class AppPaths
     /// </summary>
     public string ClaudeCodeDirectory => Path.Combine(DataDirectory, "claude-code");
 
+    /// <summary>
+    /// The folder of the memory kit: its store, and the home folder it is given. Everything the kit or the
+    /// library inside it writes stays under it, so a backup or a delete of the app's data reaches it.
+    /// </summary>
+    public string MemoryKitDirectory => Path.Combine(DataDirectory, "memory-kit");
+
     /// <summary>Where "Back up now" writes copies of the database.</summary>
     public string BackupDirectory => Path.Combine(DataDirectory, "backups");
 

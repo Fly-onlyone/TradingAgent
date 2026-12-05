@@ -1,4 +1,5 @@
 using Microsoft.Extensions.Logging;
+using TradingAgent.Agent.Memory;
 using TradingAgent.Core.Memory;
 
 namespace TradingAgent.Agent.Tests;
@@ -55,8 +56,11 @@ internal sealed class RecordingLogger<T> : ILogger<T>
 }
 
 /// <summary>A memory provider whose answers a test sets. It counts what it was asked.</summary>
-internal sealed class FakeMemoryProvider(string name = "fake") : IMemoryProvider
+internal sealed class FakeMemoryProvider(string name = "fake") : IMemoryProvider, ITurnSyncLimit
 {
+    /// <summary>The limit it says for a turn's sync; zero says none, and the manager's own applies.</summary>
+    public TimeSpan TurnSyncLimit { get; set; }
+
 #pragma warning disable CS0067 // Part of the interface; nothing here raises it.
     public event EventHandler? StatusChanged;
 #pragma warning restore CS0067
@@ -100,8 +104,21 @@ internal sealed class FakeMemoryProvider(string name = "fake") : IMemoryProvider
         return Recall(request, cancellationToken);
     }
 
-    public Task<IReadOnlyList<RecalledItem>> SearchAsync(MemorySearchRequest request, CancellationToken cancellationToken) =>
-        Task.FromResult<IReadOnlyList<RecalledItem>>([]);
+    /// <summary>What a search answers. The default finds nothing.</summary>
+    public Func<MemorySearchRequest, CancellationToken, Task<IReadOnlyList<RecalledItem>>> Search { get; set; } =
+        (_, _) => Task.FromResult<IReadOnlyList<RecalledItem>>([]);
+
+    public List<MemorySearchRequest> Searches { get; } = [];
+
+    public Task<IReadOnlyList<RecalledItem>> SearchAsync(MemorySearchRequest request, CancellationToken cancellationToken)
+    {
+        lock (Searches)
+        {
+            Searches.Add(request);
+        }
+
+        return Search(request, cancellationToken);
+    }
 
     public Task SyncTurnAsync(TurnRecord turn, CancellationToken cancellationToken)
     {

@@ -27,6 +27,7 @@ public sealed class MemoryAutoSaverTests : IDisposable
 
     private readonly KnowledgeHarness _harness = new();
     private readonly RecordingLogger<MemoryAutoSaver> _log = new();
+    private readonly FakeExtraction _extraction = new();
     private readonly MemoryCursorRepository _chats;
     private readonly MemoryAutoSaver _saver;
 
@@ -491,6 +492,52 @@ public sealed class MemoryAutoSaverTests : IDisposable
     }
 
     [Fact]
+    public async Task Beside_a_memory_service_that_extracts_chats_are_passed_over_and_never_read_later()
+    {
+        _extraction.ExtractsFromChats = true;
+        var chat = NewChat("Read by the service");
+        var passed = Say(chat, "I only trade spot.", "Noted.");
+        GoQuiet();
+        _saver.Request(chat);
+
+        Assert.Equal(0, await RunAsync());
+
+        Assert.Empty(_given);
+        Assert.Equal(passed, _chats.Find(chat)!.Cursor);
+
+        // The service stops extracting: what it read is not read again, what is said from now on is.
+        _extraction.ExtractsFromChats = false;
+        GoQuiet();
+        Assert.Equal(0, await RunAsync());
+        Assert.Empty(_given);
+
+        Say(chat, "I watch SOL and ETH.", "Noted, SOL and ETH.");
+        GoQuiet();
+        Replies(WatchFact);
+        Assert.Equal(1, await RunAsync());
+        var prompt = Assert.Single(_given).UserText;
+        Assert.Contains("<conversation>\nuser: I watch SOL and ETH.\nassistant: Noted, SOL and ETH.\n</conversation>", prompt, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Beside_a_memory_service_a_closed_trade_is_still_read_with_its_lesson()
+    {
+        _extraction.ExtractsFromChats = true;
+        var chat = NewChat("Trade");
+        Say(chat, "I never use more than 2x leverage.", "Understood.");
+        GoQuiet();
+        Replies(OneFact);
+
+        _saver.RequestForTrade(chat, "BTC-USDT long closed with a loss of 3 % (-30) after 2 hours.");
+        Assert.Equal(1, await RunAsync());
+
+        var prompt = Assert.Single(_given).UserText;
+        Assert.Contains("<trade_outcome>", prompt, StringComparison.Ordinal);
+        Assert.Contains("user: I never use more than 2x leverage.", prompt, StringComparison.Ordinal);
+        Assert.Equal(MemoryOrigin.Trade, Assert.Single(_harness.Memories.List(null, 10)).Origin);
+    }
+
+    [Fact]
     public async Task Switched_off_nothing_is_read_and_what_was_said_meanwhile_is_never_read()
     {
         Assert.True(_harness.Settings.GetValue(SettingKeys.MemoryAutoSave));
@@ -886,7 +933,8 @@ public sealed class MemoryAutoSaverTests : IDisposable
         _harness.Indexer,
         _harness.Settings,
         _harness.Clock,
-        _log);
+        _log,
+        _extraction);
 
     private Task<int> RunAsync() => _saver.RunOnceAsync(TestContext.Current.CancellationToken);
 

@@ -41,8 +41,8 @@ public sealed class EmbeddingException : Exception
 }
 
 /// <summary>
-/// An embedding provider that speaks the OpenAI embeddings API: OpenAI itself, and Ollama and
-/// LM Studio on this computer.
+/// An embedding provider that speaks the OpenAI embeddings API: OpenAI itself, and Ollama,
+/// LM Studio and llama.cpp servers on this computer.
 /// </summary>
 public sealed class OpenAiCompatibleEmbedder(HttpClient http, string name, string baseUrl, string model, string? apiKey) : IEmbedder
 {
@@ -152,16 +152,20 @@ public sealed class EmbedderResolver(ISettingsStore settings, ISecretStore secre
     public const string None = "none";
     public const string Ollama = "ollama";
     public const string LmStudio = "lmstudio";
+    public const string Llama = "llama";
     public const string OpenAi = "openai";
     public const string Custom = "custom";
 
-    public static IReadOnlyList<string> Providers { get; } = [None, Ollama, LmStudio, OpenAi, Custom];
+    public static IReadOnlyList<string> Providers { get; } = [None, Ollama, LmStudio, Llama, OpenAi, Custom];
 
     /// <summary>The address and model a provider is used with when the settings leave them empty.</summary>
     public static (string BaseUrl, string Model) DefaultsFor(string provider) => provider switch
     {
         Ollama => ("http://localhost:11434/v1", "nomic-embed-text"),
         LmStudio => ("http://localhost:1234/v1", "text-embedding-nomic-embed-text-v1.5"),
+        // No default model: a llama.cpp server serves whatever model the user loaded. Port 9931 is the
+        // one the Hugging Face Llama app starts its server on; a plain llama.cpp server uses 8080.
+        Llama => ("http://127.0.0.1:9931/v1", string.Empty),
         OpenAi => ("https://api.openai.com/v1", "text-embedding-3-small"),
         _ => (string.Empty, string.Empty),
     };
@@ -170,7 +174,7 @@ public sealed class EmbedderResolver(ISettingsStore settings, ISecretStore secre
     public IEmbedder? Resolve()
     {
         var provider = settings.GetValue(SettingKeys.EmbeddingProvider);
-        if (provider is not (Ollama or LmStudio or OpenAi or Custom))
+        if (provider is not (Ollama or LmStudio or Llama or OpenAi or Custom))
         {
             return null;
         }
@@ -251,6 +255,16 @@ public sealed partial class EmbeddingIndexer(
         _stop?.Dispose();
     }
 
+    /// <summary>
+    /// Raised by every <see cref="Request"/>, on the caller's thread: what else mirrors the same items
+    /// (<see cref="Memory.ProviderFeeder"/>) hears of a change at the same moment. A handler must return at once.
+    /// </summary>
+    /// <remarks>
+    /// An event rather than a second call at every place that saves something: those places, pages
+    /// included, already ask this indexer, and a new place cannot forget one of the two.
+    /// </remarks>
+    public event EventHandler? Requested;
+
     /// <summary>Asks for a pass soon. Cheap; safe to call after every save.</summary>
     public void Request()
     {
@@ -262,6 +276,8 @@ public sealed partial class EmbeddingIndexer(
         {
             // A pass is asked for already.
         }
+
+        Requested?.Invoke(this, EventArgs.Empty);
     }
 
     /// <summary>
@@ -474,7 +490,8 @@ public sealed partial class KnowledgeSearch(
     public const double HalfLifeDays = 30;
 
     /// <summary>Vectors less alike than this are not a match at all.</summary>
-    private const double MinimumSimilarity = 0.25;
+    /// <remarks>The memory kit's search is asked for the same bar: it compares vectors of the same model.</remarks>
+    public const double MinimumSimilarity = 0.25;
 
     /// <summary>
     /// Each way of searching brings this many times the results asked for, per kind. The final order is
@@ -605,11 +622,11 @@ public sealed partial class KnowledgeSearch(
     /// </summary>
     private async Task<float[]?> EmbedQuestionAsync(IEmbedder embedder, string query, TimeSpan? timeout, CancellationToken cancellationToken)
     {
-        using var limit = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        if (timeout is { } wait)
-        {
-            limit.CancelAfter(wait);
-        }
+        // On the search's clock, so that a test can say when the time for meaning is over.
+        using var timer = timeout is { } wait ? new CancellationTokenSource(wait, time) : null;
+        using var limit = timer is null
+            ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken)
+            : CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timer.Token);
 
         try
         {

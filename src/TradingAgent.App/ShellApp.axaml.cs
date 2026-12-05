@@ -13,6 +13,7 @@ using TradingAgent.Agent.Atk;
 using TradingAgent.Agent.Cli;
 using TradingAgent.Agent.Knowledge;
 using TradingAgent.Agent.Memory;
+using TradingAgent.Agent.Memory.Mem0;
 using TradingAgent.Agent.Models;
 using TradingAgent.Agent.News;
 using TradingAgent.Agent.Orders;
@@ -322,14 +323,51 @@ public sealed partial class ShellApp : Application
             provider.GetRequiredService<ISettingsStore>(),
             provider.GetRequiredService<ISecretStore>(),
             new HttpClient { Timeout = _webTimeout }));
+        // Asks a model server of the user's for its models: no key, no redirect, a short wait.
+        services.AddSingleton(_ => new EmbeddingModelProbe(new HttpClient(new SocketsHttpHandler { AllowAutoRedirect = false }) { Timeout = EmbeddingModelProbe.Timeout }));
         services.AddSingleton<EmbeddingIndexer>();
         services.AddSingleton<KnowledgeSearch>();
         // Memory for a run: the block of the system prompt and what is recalled for a message. The
-        // built-in provider is the only one; an outside provider would be added to the manager here.
+        // built-in provider comes first; the memory kit stands beside it while the user has it switched
+        // on, and runs as a background service of its own.
         services.AddSingleton<BuiltInMemoryProvider>();
+        services.AddSingleton<IMemoryProviderLedger, SqliteMemoryProviderLedger>();
+        services.AddSingleton<IMemoryKitLauncher>(provider => new MemoryKitLauncher(
+            AppContext.BaseDirectory,
+            info.IsDevelopmentBuild,
+            paths.MemoryKitDirectory,
+            provider.GetRequiredService<IChildProcessJob>(),
+            provider.GetRequiredService<ILogger<MemoryKitLauncher>>()));
+        services.AddSingleton(provider => new Mem0Service(
+            provider.GetRequiredService<IMemoryKitLauncher>(),
+            provider.GetRequiredService<ISettingsStore>(),
+            provider.GetRequiredService<IMemoryProviderLedger>(),
+            provider.GetRequiredService<KnowledgeIndex>(),
+            info,
+            provider.GetRequiredService<TimeProvider>(),
+            provider.GetRequiredService<ILogger<Mem0Service>>()));
+        services.AddSingleton<IChatFactExtraction>(provider => provider.GetRequiredService<Mem0Service>());
+        // A backup stops the kit while it copies its files.
+        services.AddSingleton<IMemoryServicePause>(provider => provider.GetRequiredService<Mem0Service>());
         services.AddSingleton(provider => new MemoryManager(
             provider.GetRequiredService<BuiltInMemoryProvider>(),
-            provider.GetRequiredService<ILogger<MemoryManager>>()));
+            provider.GetRequiredService<ILogger<MemoryManager>>(),
+            provider.GetRequiredService<Mem0Service>()));
+        // Mirrors the app's items into the memory kit and keeps the mirror true; idle while the kit is off.
+        services.AddSingleton(provider => new ProviderFeeder(
+            provider.GetRequiredService<Mem0Service>(),
+            provider.GetRequiredService<Mem0Service>(),
+            provider.GetRequiredService<IMemoryProviderLedger>(),
+            provider.GetRequiredService<KnowledgeIndex>(),
+            provider.GetRequiredService<EmbeddingIndexer>(),
+            provider.GetRequiredService<ISettingsStore>(),
+            provider.GetRequiredService<TimeProvider>(),
+            provider.GetRequiredService<ILogger<ProviderFeeder>>()));
+        // The pages read the service and the copy through these.
+        services.AddSingleton<IMemoryService>(provider => provider.GetRequiredService<Mem0Service>());
+        services.AddSingleton<IMemoryMirror>(provider => provider.GetRequiredService<ProviderFeeder>());
+        // The search behind search_knowledge and search_memory: the app's own, with the kit's merged in.
+        services.AddSingleton<MergedSearch>();
         services.AddSingleton(provider => new BraveSearchClient(
             new HttpClient { Timeout = _webTimeout },
             () => provider.GetRequiredService<ISecretStore>().Reveal(SecretNames.BraveSearchApiKey)));
@@ -343,7 +381,12 @@ public sealed partial class ShellApp : Application
             provider.GetRequiredService<TimeProvider>(),
             provider.GetRequiredService<ILogger<NewsCrawler>>()));
         services.AddSingleton<TradeRepository>();
-        services.AddSingleton<AdminStore>();
+        services.AddSingleton(provider => new AdminStore(
+            provider.GetRequiredService<Database>(),
+            paths,
+            provider.GetRequiredService<TimeProvider>(),
+            provider.GetRequiredService<ISettingsStore>(),
+            provider.GetRequiredService<IMemoryServicePause>()));
         services.AddSingleton<IEmailSender, SmtpEmailSender>();
         services.AddSingleton<ITool, AnalyzeMarketTool>();
         services.AddSingleton<ITool, GetTradeHistoryTool>();
@@ -394,6 +437,10 @@ public sealed partial class ShellApp : Application
         services.AddSingleton<OrderMirror>();
         services.AddSingleton<IBackgroundService>(provider => provider.GetRequiredService<OrderMirror>());
         services.AddSingleton<IBackgroundService>(provider => provider.GetRequiredService<EmbeddingIndexer>());
+        // Before the auto-saver, which asks it whether it extracts from chats.
+        services.AddSingleton<IBackgroundService>(provider => provider.GetRequiredService<Mem0Service>());
+        // After the kit, whose readiness wakes it.
+        services.AddSingleton<IBackgroundService>(provider => provider.GetRequiredService<ProviderFeeder>());
         services.AddSingleton<IBackgroundService>(provider => provider.GetRequiredService<NewsCrawler>());
         services.AddSingleton<AgentTaskScheduler>();
         services.AddSingleton<IBackgroundService>(provider => provider.GetRequiredService<AgentTaskScheduler>());

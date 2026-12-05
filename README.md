@@ -16,7 +16,10 @@ one native program: no server to run, no account to create, your data in one fil
   closed trade came to.
 - **Strategies and Knowledge**: strategies you wrote, imported from a page, or let the agent find;
   one search over strategies, trade lessons, price patterns, news and memories.
-- **Memory**: what the agent keeps between conversations, for you to read and correct.
+- **Memory**: what the agent keeps between conversations, for you to read, correct, pin and
+  delete. It saves what you tell it about yourself on its own (a switch in Settings), brings up
+  what bears on your message, and can search your earlier chats. Every memory says where it came
+  from.
 - **News**: articles collected from the feeds you choose.
 - **Notifications** on the desktop and, if you want, by email.
 - **Admin**: the log, backups, and deleting data.
@@ -69,6 +72,10 @@ This is a summary, not legal advice. Anthropic's page is the authority:
 - **Your keys** are stored encrypted for your Windows account and are never shown again. The OKX key
   is handed to the trade kit when it starts and is not written to a file.
 - **What the agent reads on the web is not an instruction.** It reads public pages only.
+- **Memory is checked and stays yours.** A memory is refused when it looks like an instruction to
+  the agent or holds a key. Only what you typed, what the agent saved from a chat with you, and
+  what your own trades taught is brought up unasked; news and strategies read from a web page are
+  found only when the agent searches, and are marked. Importing a strategy cannot trade.
 - **Crash reports** hold no keys, account data or personal details, and can be switched off on the
   Diagnostics page.
 
@@ -78,8 +85,22 @@ nothing here promises a profit.
 ## Search by meaning (optional)
 
 The Knowledge search finds by words out of the box. To let it also find texts that mean the same in
-other words, choose an embedding provider on the Knowledge page: [Ollama](https://ollama.com) or
-LM Studio on your own computer, or OpenAI.
+other words, choose an embedding provider on the Knowledge page: [Ollama](https://ollama.com),
+LM Studio, the Llama app or another OpenAI-compatible server on your own computer, or OpenAI. For a
+local server the page can list the models it serves.
+
+## Local memory service (optional)
+
+The app remembers on its own. Beside that you can switch on a memory service on the Knowledge page:
+[Mem0](https://github.com/mem0ai/mem0) open source, bundled with the app and run on your computer.
+With a chat model it picks facts about you out of your chats; the app checks each fact before it
+trusts it, and you can read, edit and delete every one on the Memory page.
+
+- It talks **only to model servers on your own computer** and refuses any other address and cloud
+  models. It needs a local embedding server (above); a local chat model is optional, and without
+  one it extracts no facts.
+- It is off until you switch it on. The app's own memory works the same with it off.
+- Its data is in your data folder, and a backup holds it together with the database.
 
 ## Build from source
 
@@ -94,7 +115,8 @@ dotnet run --project src/TradingAgent.App
 
 A Debug build keeps its data apart, in `%LOCALAPPDATA%\TradingAgent-Dev\`. For the agent to trade
 from a build of your own, install the OKX trade kit: `npm install -g @okx_ai/okx-trade-mcp@1.3.3`.
-Release builds bundle it.
+For the local memory service, run `./build/memory-kit/setup-dev.ps1` once: it downloads the pinned
+Node and installs the memory kit in place. Release builds bundle both.
 
 ```powershell
 dotnet publish src/TradingAgent.App -c Release -r win-x64 -o publish
@@ -105,7 +127,8 @@ dotnet publish src/TradingAgent.App -c Release -r win-x64 -o publish
 C# on .NET 10, [Avalonia](https://avaloniaui.net) 12, compiled ahead of time to one native program;
 SQLite for everything it stores; [Velopack](https://velopack.io) for the installer and updates. The
 [OKX trade kit](https://www.npmjs.com/package/@okx_ai/okx-trade-mcp) runs as a helper process and is
-the only part that can write to the exchange.
+the only part that can write to the exchange. The memory kit, a small program around Mem0, is a
+second helper process that runs only while the local memory service is switched on.
 
 The design notes are in [`obsidian/07-Desktop`](obsidian/07-Desktop/_index.md); the rules for
 working on the code are in [`CLAUDE.md`](CLAUDE.md). The app replaces an earlier Python, React and

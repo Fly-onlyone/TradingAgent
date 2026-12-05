@@ -3,6 +3,7 @@ using Avalonia.Threading;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using TradingAgent.Agent.Knowledge;
+using TradingAgent.Agent.Memory.Mem0;
 using TradingAgent.Core.Memory;
 using TradingAgent.Data.Knowledge;
 
@@ -65,6 +66,27 @@ internal sealed class MemoryItemViewModel(Memory memory, bool isNew = false, str
     };
 }
 
+/// <summary>One fact the memory service picked out of a chat.</summary>
+internal sealed class FactItemViewModel(ProviderFact fact)
+{
+    public ProviderFact Source { get; } = fact;
+
+    public string Id => Source.Id;
+
+    public string Text => Source.Text;
+
+    public bool Trusted => Source.Trusted;
+
+    public string Line => Source.UpdatedAt > 0 ? $"Written {Display.Time(Source.UpdatedAt)}" : "Written at an unknown time";
+
+    /// <summary>Whether the app lets the fact into a chat by itself, in words.</summary>
+    public string TrustWords => Trusted
+        ? "trusted: can be recalled into a chat automatically"
+        : "not trusted: found by search only";
+
+    public string Detail => $"{Line}. This fact is {TrustWords}.";
+}
+
 /// <summary>The Memory page: what the agent keeps between conversations, to read, correct, add and remove.</summary>
 internal sealed partial class MemoryViewModel : PageViewModel
 {
@@ -72,6 +94,12 @@ internal sealed partial class MemoryViewModel : PageViewModel
 
     /// <summary>The filter that shows the memories another one replaced, instead of a category.</summary>
     public const string ReplacedFilter = "replaced";
+
+    /// <summary>The filter that shows the facts the memory service keeps, instead of the app's own memories.</summary>
+    public const string FactsFilter = "from the memory service";
+
+    /// <summary>What the page says when an edit found its fact gone.</summary>
+    public const string FactNotSaved = "Not saved: the memory service no longer has this fact. Your text is still in the form.";
 
     /// <summary>What the page says when an edit found its memory replaced or gone.</summary>
     public const string NotSaved =
@@ -82,17 +110,27 @@ internal sealed partial class MemoryViewModel : PageViewModel
     private readonly MemoryRepository _memories;
     private readonly KnowledgeSearch _search;
     private readonly EmbeddingIndexer _indexer;
+    private readonly IMemoryService _service;
     private readonly Action<Action> _post;
     private int _version;
     private bool _active;
     private HashSet<string> _newThisVisit = [];
 
-    public MemoryViewModel(MemoryRepository memories, KnowledgeSearch search, EmbeddingIndexer indexer, Action<Action>? post = null)
+    public MemoryViewModel(MemoryRepository memories, KnowledgeSearch search, EmbeddingIndexer indexer, IMemoryService service, Action<Action>? post = null)
     {
         _memories = memories;
         _search = search;
         _indexer = indexer;
+        _service = service;
         _post = post ?? (action => Dispatcher.UIThread.Post(action));
+        // The service may become ready while its facts are on show.
+        service.StatusChanged += (_, _) => _post(() =>
+        {
+            if (ShowingFacts)
+            {
+                Reload();
+            }
+        });
         Reload();
     }
 
@@ -100,7 +138,10 @@ internal sealed partial class MemoryViewModel : PageViewModel
 
     public ObservableCollection<MemoryItemViewModel> Items { get; } = [];
 
-    public IReadOnlyList<string> Filters { get; } = [AllCategories, .. MemoryRepository.Categories, ReplacedFilter];
+    /// <summary>The facts the memory service keeps, while <see cref="FactsFilter"/> is chosen. Otherwise empty.</summary>
+    public ObservableCollection<FactItemViewModel> Facts { get; } = [];
+
+    public IReadOnlyList<string> Filters { get; } = [AllCategories, .. MemoryRepository.Categories, ReplacedFilter, FactsFilter];
 
     public IReadOnlyList<string> Categories { get; } = MemoryRepository.Categories;
 
@@ -119,7 +160,7 @@ internal sealed partial class MemoryViewModel : PageViewModel
     public partial string Query { get; set; } = string.Empty;
 
     [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(ShowingReplaced), nameof(EmptyTitle), nameof(EmptyText))]
+    [NotifyPropertyChangedFor(nameof(ShowingReplaced), nameof(ShowingFacts), nameof(ShowingMemories), nameof(EmptyTitle), nameof(EmptyText))]
     public partial string Filter { get; set; } = AllCategories;
 
     [ObservableProperty]
@@ -145,13 +186,46 @@ internal sealed partial class MemoryViewModel : PageViewModel
     /// <summary>True while the list shows the replaced memories. Nothing can be added, changed or pinned then.</summary>
     public bool ShowingReplaced => Filter == ReplacedFilter;
 
+    /// <summary>True while the list shows the facts of the memory service instead of the app's memories.</summary>
+    public bool ShowingFacts => Filter == FactsFilter;
+
+    /// <summary>True while the list shows the app's own memories, which can be added, changed and pinned.</summary>
+    public bool ShowingMemories => !ShowingReplaced && !ShowingFacts;
+
+    /// <summary>True when there is nothing in the list that is shown.</summary>
+    [ObservableProperty]
+    public partial bool IsEmpty { get; set; } = true;
+
+    /// <summary>The fact chosen in the list.</summary>
+    [ObservableProperty]
+    [NotifyCanExecuteChangedFor(nameof(SaveFactCommand), nameof(DeleteFactCommand))]
+    public partial FactItemViewModel? SelectedFact { get; set; }
+
+    /// <summary>The text in the form of a fact.</summary>
+    [ObservableProperty]
+    [NotifyCanExecuteChangedFor(nameof(SaveFactCommand))]
+    public partial string FactText { get; set; } = string.Empty;
+
+    /// <summary>Why the last text of a fact was not stored, or what went wrong. Empty when nothing did.</summary>
+    [ObservableProperty]
+    public partial string FactMessage { get; set; } = string.Empty;
+
+    /// <summary>Why no facts are listed: the service's own sentence. Empty when the list was read.</summary>
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(EmptyTitle), nameof(EmptyText))]
+    public partial string FactsNotice { get; set; } = string.Empty;
+
     /// <summary>What pressing the pin button does to the chosen memory.</summary>
     public string PinLabel => Selected?.Pinned == true ? "Unpin" : "Pin";
 
-    public string EmptyTitle => ShowingReplaced ? "Nothing replaced" : "Nothing remembered";
+    public string EmptyTitle =>
+        ShowingFacts ? (FactsNotice.Length > 0 ? "No facts to show" : "No facts kept")
+        : ShowingReplaced ? "Nothing replaced"
+        : "Nothing remembered";
 
-    public string EmptyText => ShowingReplaced
-        ? "A memory that another one replaced waits here until you restore it."
+    public string EmptyText =>
+        ShowingFacts ? (FactsNotice.Length > 0 ? FactsNotice : "The memory service keeps the facts it picks out of your chats. It has kept none yet.")
+        : ShowingReplaced ? "A memory that another one replaced waits here until you restore it."
         : "The agent saves memories by itself while you talk. You can also write one on the right.";
 
     /// <summary>
@@ -228,6 +302,8 @@ internal sealed partial class MemoryViewModel : PageViewModel
         if (Selected is { } item)
         {
             _memories.Delete(item.Source.Id);
+            // Also wakes the feeder: the copy in the memory service goes at once, not after ten minutes.
+            _indexer.Request();
             Selected = null;
             Content = string.Empty;
             Message = string.Empty;
@@ -258,9 +334,81 @@ internal sealed partial class MemoryViewModel : PageViewModel
         }
     }
 
-    private bool CanAdd() => !ShowingReplaced && !string.IsNullOrWhiteSpace(Content);
+    /// <summary>
+    /// Changes one fact of the memory service. The guard's refusal, or the service's sentence for why it
+    /// could not, is shown in <see cref="FactMessage"/>, and the text stays in the form.
+    /// </summary>
+    [RelayCommand(CanExecute = nameof(CanSaveFact))]
+    public async Task SaveFactAsync()
+    {
+        if (SelectedFact is not { } fact)
+        {
+            return;
+        }
 
-    private bool CanChange() => !ShowingReplaced && Selected is not null;
+        var text = FactText;
+        string message;
+        var saved = false;
+        try
+        {
+            saved = await Task.Run(() => _service.UpdateFactAsync(fact.Id, text, CancellationToken.None)).ConfigureAwait(false);
+            message = saved ? string.Empty : FactNotSaved;
+        }
+        catch (Exception ex) when (ex is MemoryRefusedException or MemoryKitException)
+        {
+            message = ex.Message;
+        }
+
+        _post(() =>
+        {
+            FactMessage = message;
+            // Read again when the fact is gone, so that the list shows what the service holds now.
+            if (saved || message == FactNotSaved)
+            {
+                Reload();
+            }
+        });
+    }
+
+    /// <summary>Removes the chosen fact from the memory service for good, in one step like a memory.</summary>
+    [RelayCommand(CanExecute = nameof(CanDeleteFact))]
+    public async Task DeleteFactAsync()
+    {
+        if (SelectedFact is not { } fact)
+        {
+            return;
+        }
+
+        var message = string.Empty;
+        try
+        {
+            await Task.Run(() => _service.DeleteFactAsync(fact.Id, CancellationToken.None)).ConfigureAwait(false);
+        }
+        catch (MemoryKitException ex)
+        {
+            message = ex.Message;
+        }
+
+        _post(() =>
+        {
+            FactMessage = message;
+            if (message.Length == 0)
+            {
+                SelectedFact = null;
+                FactText = string.Empty;
+            }
+
+            Reload();
+        });
+    }
+
+    private bool CanSaveFact() => ShowingFacts && SelectedFact is not null && !string.IsNullOrWhiteSpace(FactText);
+
+    private bool CanDeleteFact() => ShowingFacts && SelectedFact is not null;
+
+    private bool CanAdd() => ShowingMemories && !string.IsNullOrWhiteSpace(Content);
+
+    private bool CanChange() => ShowingMemories && Selected is not null;
 
     private bool CanSave() => CanChange() && !string.IsNullOrWhiteSpace(Content);
 
@@ -274,6 +422,13 @@ internal sealed partial class MemoryViewModel : PageViewModel
         Selected = null;
         Content = string.Empty;
         Message = string.Empty;
+        SelectedFact = null;
+        FactText = string.Empty;
+        FactMessage = string.Empty;
+        FactsNotice = string.Empty;
+        Facts.Clear();
+        SaveFactCommand.NotifyCanExecuteChanged();
+        DeleteFactCommand.NotifyCanExecuteChanged();
         AddCommand.NotifyCanExecuteChanged();
         SaveCommand.NotifyCanExecuteChanged();
         DeleteCommand.NotifyCanExecuteChanged();
@@ -291,6 +446,14 @@ internal sealed partial class MemoryViewModel : PageViewModel
         }
     }
 
+    partial void OnSelectedFactChanged(FactItemViewModel? value)
+    {
+        if (value is not null)
+        {
+            FactText = value.Text;
+        }
+    }
+
     private void Reload() => Settled = ReloadAsync();
 
     /// <summary>
@@ -300,7 +463,12 @@ internal sealed partial class MemoryViewModel : PageViewModel
     private Task ReloadAsync()
     {
         var version = ++_version;
-        var category = Filter is AllCategories or ReplacedFilter ? null : Filter;
+        var category = Filter is AllCategories or ReplacedFilter or FactsFilter ? null : Filter;
+        if (ShowingFacts)
+        {
+            return LoadFactsAsync(version, Query);
+        }
+
         if (ShowingReplaced)
         {
             var replaced = _memories.ListReplaced(ListLimit)
@@ -316,6 +484,63 @@ internal sealed partial class MemoryViewModel : PageViewModel
         }
 
         return SearchAsync(Query, category, version);
+    }
+
+    /// <summary>
+    /// Lists the service's facts live, off the UI thread. When the service is not ready, the page shows
+    /// its status sentence in place of the list.
+    /// </summary>
+    private async Task LoadFactsAsync(int version, string query)
+    {
+        IReadOnlyList<ProviderFact> facts = [];
+        var notice = string.Empty;
+        if (_service.Status != ProviderStatus.Ready)
+        {
+            notice = _service.StatusText;
+        }
+        else
+        {
+            try
+            {
+                facts = await Task.Run(() => _service.ListFactsAsync(ListLimit, CancellationToken.None)).ConfigureAwait(false);
+            }
+            catch (MemoryKitException ex)
+            {
+                notice = ex.Message;
+            }
+        }
+
+        _post(() =>
+        {
+            if (version == _version)
+            {
+                ShowFacts(facts, notice, query);
+            }
+        });
+    }
+
+    private void ShowFacts(IReadOnlyList<ProviderFact> facts, string notice, string query)
+    {
+        var keep = SelectedFact?.Id;
+        var typed = FactText;
+        var wanted = query.Trim();
+        Items.Clear();
+        Facts.Clear();
+        // Newest first; a fact the service dates alike keeps the service's order.
+        foreach (var fact in facts.OrderByDescending(fact => fact.UpdatedAt).Where(fact => wanted.Length == 0 || fact.Text.Contains(wanted, StringComparison.OrdinalIgnoreCase)))
+        {
+            Facts.Add(new FactItemViewModel(fact));
+        }
+
+        FactsNotice = notice;
+        IsEmpty = Facts.Count == 0;
+        Count = Facts.Count == 1 ? "1 fact" : $"{Facts.Count} facts";
+        SelectedFact = keep is null ? null : Facts.FirstOrDefault(item => item.Id == keep);
+        if (SelectedFact is not null)
+        {
+            // The same fact is chosen again: what the user typed in the form is not taken away.
+            FactText = typed;
+        }
     }
 
     private async Task SearchAsync(string query, string? category, int version)
@@ -376,6 +601,7 @@ internal sealed partial class MemoryViewModel : PageViewModel
         }
 
         MarkShownAsSeen();
+        IsEmpty = Items.Count == 0;
 
         var noun = ShowingReplaced ? "replaced memor" : "memor";
         Count = Items.Count == 1 ? $"1 {noun}y" : $"{Items.Count} {noun}ies";

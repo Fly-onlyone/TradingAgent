@@ -93,7 +93,7 @@
         <TabItem Header="Backup">
           <Grid RowDefinitions="Auto,Auto,Auto,*,Auto">
             <TextBlock Classes="body2 secondary" TextWrapping="Wrap"
-                       Text="A backup is a copy of the whole database: chats, tasks, strategies, settings, and your keys, which stay encrypted for your Windows account. A backup can be restored on this Windows account only." />
+                       Text="A backup is a copy of the whole database: chats, tasks, strategies, settings, and your keys, which stay encrypted for your Windows account. It also holds the files of the local memory service, with the facts it kept from chats; the service is stopped for a moment while they are copied. A backup can be restored on this Windows account only." />
             <WrapPanel Grid.Row="1" Margin="0,12,0,4">
               <Button Classes="contained" Margin="0,0,8,8" AutomationProperties.Name="Back up now" Command="{Binding BackUpCommand}">
                 <StackPanel Orientation="Horizontal" Spacing="8">
@@ -164,7 +164,7 @@
     <c:Dialog Grid.RowSpan="2" Margin="-24" Title="Restore a backup"
               IsOpen="{Binding ConfirmingRestore}"
               CloseCommand="{Binding CancelRestoreCommand}"
-              Content="When the app next starts, the chosen backup takes the place of the database. Everything newer than the backup is no longer shown. The replaced database is kept in the data folder as trading-agent.db.before-restore.">
+              Content="When the app next starts, the chosen backup takes the place of the database and of the memory service's files. Everything newer than the backup is no longer shown. The replaced database is kept in the data folder as trading-agent.db.before-restore, and the replaced files of the memory service as memory-kit.before-restore. A backup made before this version holds the database only: restoring it brings back the database, and the memory service then starts empty and is filled again with your memories, strategies and the rest, if the copy is switched on. The facts it kept from chats are not brought back.">
       <c:Dialog.Actions>
         <StackPanel Orientation="Horizontal" Spacing="8">
           <Button Content="No" Command="{Binding CancelRestoreCommand}" />

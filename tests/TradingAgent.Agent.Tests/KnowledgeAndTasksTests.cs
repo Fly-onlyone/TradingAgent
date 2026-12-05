@@ -32,6 +32,12 @@ namespace TradingAgent.Agent.Tests;
 /// <summary>Everything slice 2 stands on, over one temporary database, with a runtime a test scripts.</summary>
 internal sealed class KnowledgeHarness : IDisposable
 {
+    /// <summary>
+    /// The recall budget of a test that is not about the budget. The app's own 1.5 seconds is real time:
+    /// on a busy computer a first search can take longer, and the test would then see no recalled block.
+    /// </summary>
+    public static readonly TimeSpan PatientRecall = TimeSpan.FromSeconds(30);
+
     private readonly TempDatabase _temp = new();
 
     public KnowledgeHarness()
@@ -49,7 +55,8 @@ internal sealed class KnowledgeHarness : IDisposable
         Search = new KnowledgeSearch(Index, Embedders, Clock, NullLogger<KnowledgeSearch>.Instance);
         Notifications = new NotificationService(Database, Settings, new SilentToasts(), Clock, NullLogger<NotificationService>.Instance);
         Provider = new BuiltInMemoryProvider(Memories, Search, Index);
-        Manager = new MemoryManager(Provider, MemoryLog);
+        Manager = new MemoryManager(Provider, MemoryLog) { RecallBudget = PatientRecall };
+        Lookup = new MergedSearch(Search, Index, Manager);
         Runner = new AgentRunner(Sessions, Messages, Events, new Resolver(this), NullLogger<AgentRunner>.Instance, Manager);
     }
 
@@ -91,6 +98,9 @@ internal sealed class KnowledgeHarness : IDisposable
     public RecordingLogger<MemoryManager> MemoryLog { get; } = new();
 
     public MemoryManager Manager { get; }
+
+    /// <summary>The search the tools use: the built-in one, with no outside provider beside it.</summary>
+    public MergedSearch Lookup { get; }
 
     public NotificationService Notifications { get; }
 
@@ -148,6 +158,8 @@ internal sealed class KnowledgeHarness : IDisposable
 
 internal sealed class TestClock(DateTimeOffset now) : TimeProvider
 {
+    private readonly List<ManualTimer> _timers = [];
+
     public DateTimeOffset Now { get; set; } = now;
 
     /// <summary>The time zone of the computer. A test of a time of day sets one, so that it does not depend on where it runs.</summary>
@@ -155,7 +167,107 @@ internal sealed class TestClock(DateTimeOffset now) : TimeProvider
 
     public override TimeZoneInfo LocalTimeZone => Zone;
 
+    /// <summary>
+    /// True: a timer made on this clock from now on fires only when <see cref="Advance"/> moves the clock
+    /// past its time. False (the default): timers run on real time, as before.
+    /// </summary>
+    /// <remarks>For a test of a time limit that must not depend on how busy the computer is.</remarks>
+    public bool ManualTimers { get; set; }
+
     public override DateTimeOffset GetUtcNow() => Now;
+
+    public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+    {
+        if (!ManualTimers)
+        {
+            return base.CreateTimer(callback, state, dueTime, period);
+        }
+
+        var timer = new ManualTimer(this, callback, state);
+        timer.Change(dueTime, period);
+        return timer;
+    }
+
+    /// <summary>True when a manual timer waits to fire at exactly <paramref name="at"/>: a wait was started.</summary>
+    public bool HasTimerDueAt(DateTimeOffset at)
+    {
+        lock (_timers)
+        {
+            return _timers.Any(timer => timer.DueAt == at);
+        }
+    }
+
+    /// <summary>Moves the clock and fires, on this thread, every manual timer whose time came.</summary>
+    public void Advance(TimeSpan by)
+    {
+        List<ManualTimer> due;
+        lock (_timers)
+        {
+            Now += by;
+            due = [.. _timers.Where(timer => timer.DueAt <= Now)];
+            foreach (var timer in due)
+            {
+                timer.Rearm();
+            }
+        }
+
+        foreach (var timer in due)
+        {
+            timer.Fire();
+        }
+    }
+
+    private sealed class ManualTimer(TestClock clock, TimerCallback callback, object? state) : ITimer
+    {
+        private TimeSpan _period = Timeout.InfiniteTimeSpan;
+
+        public DateTimeOffset DueAt { get; private set; } = DateTimeOffset.MaxValue;
+
+        public bool Change(TimeSpan dueTime, TimeSpan period)
+        {
+            lock (clock._timers)
+            {
+                _period = period;
+                DueAt = dueTime == Timeout.InfiniteTimeSpan ? DateTimeOffset.MaxValue : clock.Now + dueTime;
+                if (!clock._timers.Contains(this))
+                {
+                    clock._timers.Add(this);
+                }
+            }
+
+            return true;
+        }
+
+        /// <summary>Called under the lock: the next time of a periodic timer, or none.</summary>
+        public void Rearm()
+        {
+            if (_period == Timeout.InfiniteTimeSpan || _period <= TimeSpan.Zero)
+            {
+                clock._timers.Remove(this);
+                DueAt = DateTimeOffset.MaxValue;
+            }
+            else
+            {
+                DueAt += _period;
+            }
+        }
+
+        public void Fire() => callback(state);
+
+        public void Dispose()
+        {
+            lock (clock._timers)
+            {
+                clock._timers.Remove(this);
+            }
+        }
+
+        public ValueTask DisposeAsync()
+        {
+            Dispose();
+            return ValueTask.CompletedTask;
+        }
+    }
 }
 
 internal sealed class MemorySecrets : ISecretStore
@@ -184,16 +296,20 @@ internal sealed class EmbeddingStub : HttpMessageHandler
     /// <summary>The vector of a text, for a test that needs more than two directions. It need not be of length one.</summary>
     public Func<string, float[]>? Vector { get; set; }
 
-    /// <summary>How long the server takes to answer. For a test of what does not wait for it.</summary>
+    /// <summary>How long the server takes to answer; <see cref="Timeout.InfiniteTimeSpan"/> for never. For a test of what does not wait for it.</summary>
     public TimeSpan Delay { get; set; }
+
+    /// <summary>Completed when a request starts to wait out <see cref="Delay"/>.</summary>
+    public TaskCompletionSource Waiting { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
     {
         using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(cancellationToken));
         var texts = body.RootElement.GetProperty("input").EnumerateArray().Select(item => item.GetString()!).ToList();
         Requests.Add((request.RequestUri!, request.Headers.Authorization?.ToString(), body.RootElement.GetProperty("model").GetString()!, texts.Count));
-        if (Delay > TimeSpan.Zero)
+        if (Delay != TimeSpan.Zero)
         {
+            Waiting.TrySetResult();
             await Task.Delay(Delay, cancellationToken);
         }
 
@@ -240,6 +356,22 @@ public sealed class EmbeddingTests : IDisposable
         Assert.Null(_harness.Embedders.Resolve());
         _harness.Settings.SetValue(SettingKeys.EmbeddingBaseUrl, "file:///c:/embeddings");
         Assert.Null(_harness.Embedders.Resolve());
+    }
+
+    [Fact]
+    public async Task Llama_has_a_usual_address_but_no_usual_model_and_sends_no_key()
+    {
+        Assert.Equal(["none", "ollama", "lmstudio", "llama", "openai", "custom"], EmbedderResolver.Providers);
+        Assert.Equal(("http://127.0.0.1:9931/v1", string.Empty), EmbedderResolver.DefaultsFor(EmbedderResolver.Llama));
+
+        _harness.Secrets.Save(SecretNames.OpenAiApiKey, "test-openai-key");
+        _harness.Settings.SetValue(SettingKeys.EmbeddingProvider, EmbedderResolver.Llama);
+        Assert.Null(_harness.Embedders.Resolve());
+
+        _harness.Settings.SetValue(SettingKeys.EmbeddingModel, "Qwen/Qwen3-Embedding-0.6B-GGUF:Q8_0");
+        Assert.Equal("llama:Qwen/Qwen3-Embedding-0.6B-GGUF:Q8_0", _harness.Embedders.Resolve()!.Name);
+        await _harness.Embedders.Resolve()!.EmbedAsync(["a"], TestContext.Current.CancellationToken);
+        Assert.Equal(("http://127.0.0.1:9931/v1/embeddings", null), (_harness.Embedding.Requests[0].Url.ToString(), _harness.Embedding.Requests[0].Authorization));
     }
 
     [Fact]
@@ -324,7 +456,7 @@ public sealed class KnowledgeToolsTests : IDisposable
     {
         var context = _harness.NewContext();
         var save = new SaveMemoryTool(_harness.Memories, _harness.Sessions, _harness.Indexer);
-        var search = new SearchMemoryTool(_harness.Memories, _harness.Search);
+        var search = new SearchMemoryTool(_harness.Memories, _harness.Lookup);
 
         var saved = await save.InvokeAsync(KnowledgeHarness.Json("""{"content":"The user trades spot only.","category":"preference","tags":"spot, rules"}"""), context, TestContext.Current.CancellationToken);
         var missing = await save.InvokeAsync(KnowledgeHarness.Json("""{"category":"preference"}"""), context, TestContext.Current.CancellationToken);
@@ -343,7 +475,7 @@ public sealed class KnowledgeToolsTests : IDisposable
         Assert.Contains("\"origin\":\"agent_chat\"", found.Content, StringComparison.Ordinal);
         Assert.Contains("\"origin\":\"agent_chat\"", listed.Content, StringComparison.Ordinal);
 
-        var delete = new DeleteMemoryTool(_harness.Memories, _harness.Sessions);
+        var delete = new DeleteMemoryTool(_harness.Memories, _harness.Sessions, _harness.Indexer);
         Assert.Equal(ToolCallStatus.Succeeded, (await delete.InvokeAsync(KnowledgeHarness.Json($$"""{"id":"{{memory.Id}}"}"""), context, TestContext.Current.CancellationToken)).Status);
         Assert.Equal(ToolCallStatus.Failed, (await delete.InvokeAsync(KnowledgeHarness.Json($$"""{"id":"{{memory.Id}}"}"""), context, TestContext.Current.CancellationToken)).Status);
     }
@@ -425,7 +557,7 @@ public sealed class KnowledgeToolsTests : IDisposable
     public async Task A_run_that_reads_strangers_text_cannot_delete_a_memory(SessionPurpose purpose)
     {
         var memory = _harness.Memories.Add("general", "The user trades spot only.", MemoryOrigin.User);
-        var delete = new DeleteMemoryTool(_harness.Memories, _harness.Sessions);
+        var delete = new DeleteMemoryTool(_harness.Memories, _harness.Sessions, _harness.Indexer);
         var context = new ToolContext(_harness.Sessions.Create(purpose: purpose).Id, "message", "toolu_1");
 
         var refused = await delete.InvokeAsync(KnowledgeHarness.Json($$"""{"id":"{{memory.Id}}"}"""), context, TestContext.Current.CancellationToken);
@@ -441,7 +573,7 @@ public sealed class KnowledgeToolsTests : IDisposable
         var pinned = _harness.Memories.Add("general", "The user trades spot only.", MemoryOrigin.User);
         var loose = _harness.Memories.Add("general", "The user likes BTC.", MemoryOrigin.AgentChat);
         Assert.True(_harness.Memories.SetPinned(pinned.Id, true));
-        var delete = new DeleteMemoryTool(_harness.Memories, _harness.Sessions);
+        var delete = new DeleteMemoryTool(_harness.Memories, _harness.Sessions, _harness.Indexer);
         var context = _harness.NewContext();
 
         var refused = await delete.InvokeAsync(KnowledgeHarness.Json($$"""{"id":"{{pinned.Id}}"}"""), context, TestContext.Current.CancellationToken);
@@ -458,7 +590,7 @@ public sealed class KnowledgeToolsTests : IDisposable
     public async Task A_memory_is_not_deleted_for_a_session_that_is_gone()
     {
         var memory = _harness.Memories.Add("general", "The user trades spot only.", MemoryOrigin.User);
-        var delete = new DeleteMemoryTool(_harness.Memories, _harness.Sessions);
+        var delete = new DeleteMemoryTool(_harness.Memories, _harness.Sessions, _harness.Indexer);
         var context = new ToolContext("000000000000000000000000", "message", "toolu_1");
 
         var refused = await delete.InvokeAsync(KnowledgeHarness.Json($$"""{"id":"{{memory.Id}}"}"""), context, TestContext.Current.CancellationToken);
@@ -489,7 +621,7 @@ public sealed class KnowledgeToolsTests : IDisposable
         await save.InvokeAsync(KnowledgeHarness.Json("""{"name":"Pullback entry","description":"Buy the pullback to the range high."}"""), chat, TestContext.Current.CancellationToken);
         _harness.Memories.Add("general", "The user asked about the range high.", MemoryOrigin.User);
 
-        var found = await new SearchKnowledgeTool(_harness.Search).InvokeAsync(KnowledgeHarness.Json("""{"query":"range high"}"""), chat, TestContext.Current.CancellationToken);
+        var found = await new SearchKnowledgeTool(_harness.Lookup).InvokeAsync(KnowledgeHarness.Json("""{"query":"range high"}"""), chat, TestContext.Current.CancellationToken);
 
         using var document = JsonDocument.Parse(found.Content);
         var results = document.RootElement.GetProperty("results").EnumerateArray().ToList();
@@ -507,7 +639,7 @@ public sealed class KnowledgeToolsTests : IDisposable
     public async Task Search_memory_says_who_wrote_each_memory()
     {
         _harness.Memories.Add("general", "The user trades spot only.", MemoryOrigin.User);
-        var search = new SearchMemoryTool(_harness.Memories, _harness.Search);
+        var search = new SearchMemoryTool(_harness.Memories, _harness.Lookup);
         var context = _harness.NewContext();
 
         var found = await search.InvokeAsync(KnowledgeHarness.Json("""{"query":"spot"}"""), context, TestContext.Current.CancellationToken);
@@ -554,7 +686,7 @@ public sealed class KnowledgeToolsTests : IDisposable
         Assert.Equal("https://example.com/s", strategy.SourceUrl);
 
         _harness.Memories.Add("general", "The user asked about breakout trades.", MemoryOrigin.AgentChat);
-        var search = new SearchKnowledgeTool(_harness.Search);
+        var search = new SearchKnowledgeTool(_harness.Lookup);
         var everywhere = await search.InvokeAsync(KnowledgeHarness.Json("""{"query":"breakout"}"""), context, TestContext.Current.CancellationToken);
         var strategiesOnly = await search.InvokeAsync(KnowledgeHarness.Json("""{"query":"breakout","kinds":["strategy"]}"""), context, TestContext.Current.CancellationToken);
         var nowhere = await search.InvokeAsync(KnowledgeHarness.Json("""{"query":"breakout","kinds":["orders"]}"""), context, TestContext.Current.CancellationToken);

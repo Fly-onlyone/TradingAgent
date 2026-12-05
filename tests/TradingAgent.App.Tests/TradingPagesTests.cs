@@ -237,14 +237,14 @@ public sealed class TradingPagesTests : IDisposable
     {
         var paths = new AppPaths(_folder, isDevelopmentBuild: false);
         paths.EnsureCreated();
-        var admin = new AdminStore(_pages.Agent.Database, paths, TimeProvider.System);
+        var admin = new AdminStore(_pages.Agent.Database, paths, TimeProvider.System, _pages.Agent.Settings);
         new LogRepository(_pages.Agent.Database).InsertBatch(
         [
             new LogEntry(1000, LogLevel.Warning, "TradingAgent.Agent.Atk.AtkService", "The trade kit stopped.", null),
             new LogEntry(2000, LogLevel.Error, "TradingAgent.Agent.Runs.AgentRunner", "The run failed.", "System.InvalidOperationException: boom"),
         ]);
         _pages.Memories.Add("general", "To be deleted.", MemoryOrigin.AgentChat);
-        var page = new AdminViewModel(admin, _pages.Agent.Database, action => action());
+        var page = new AdminViewModel(admin, _pages.Agent.Database, post: action => action());
 
         Assert.Equal(["AgentRunner", "AtkService"], page.Logs.Select(log => log.Logger));
         page.LogLevel = "error";

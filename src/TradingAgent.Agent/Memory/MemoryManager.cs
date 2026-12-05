@@ -51,8 +51,22 @@ public sealed partial class MemoryManager
     /// <summary>How long a turn waits for recall. After that it goes on without the block.</summary>
     public static readonly TimeSpan DefaultRecallBudget = TimeSpan.FromSeconds(1.5);
 
-    /// <summary>How long a provider may take to learn from a turn, in the background.</summary>
-    private static readonly TimeSpan _syncTimeout = TimeSpan.FromMinutes(2);
+    /// <summary>
+    /// How long a search the agent asked for waits for the outside provider. After that the built-in
+    /// results stand alone.
+    /// </summary>
+    /// <remarks>
+    /// Longer than recall's: the agent asked and waits for a tool anyway. Short enough that a provider
+    /// whose search reads ten thousand items one by one (about 2.8 s in the spike) does not slow every
+    /// search the agent makes.
+    /// </remarks>
+    public static readonly TimeSpan DefaultSearchBudget = TimeSpan.FromSeconds(2);
+
+    /// <summary>
+    /// How long a provider may take to learn from a turn, in the background, unless it says its own
+    /// limit (<see cref="ITurnSyncLimit"/>).
+    /// </summary>
+    public static readonly TimeSpan DefaultSyncTimeout = TimeSpan.FromMinutes(2);
 
     private readonly IMemoryProvider _builtIn;
     private readonly ILogger<MemoryManager> _logger;
@@ -60,16 +74,36 @@ public sealed partial class MemoryManager
     private IMemoryProvider? _outside;
     private Task _pending = Task.CompletedTask;
 
-    public MemoryManager(IMemoryProvider builtIn, ILogger<MemoryManager> logger)
+    /// <param name="builtIn">The app's own provider. It is always asked, and its answer comes first.</param>
+    /// <param name="logger">Receives failures by kind. Never text.</param>
+    /// <param name="outside">
+    /// The outside provider, when one is set up; null for none. It is asked only while it is available and
+    /// ready (<see cref="AddOutside"/>).
+    /// </param>
+    public MemoryManager(IMemoryProvider builtIn, ILogger<MemoryManager> logger, IMemoryProvider? outside = null)
     {
         ArgumentNullException.ThrowIfNull(builtIn);
         ArgumentNullException.ThrowIfNull(logger);
         _builtIn = builtIn;
         _logger = logger;
+        if (outside is not null)
+        {
+            AddOutside(outside);
+        }
     }
 
     /// <summary>How long <see cref="RecallAsync"/> waits. Tests set a shorter time.</summary>
     public TimeSpan RecallBudget { get; init; } = DefaultRecallBudget;
+
+    /// <summary>How long <see cref="SearchOutsideAsync"/> waits. Tests set a shorter time.</summary>
+    public TimeSpan SearchBudget { get; init; } = DefaultSearchBudget;
+
+    /// <summary>The clock the budgets are measured on.</summary>
+    /// <remarks>
+    /// A test gives one whose timers it moves itself, so that "the budget is over" does not depend on
+    /// how busy the computer is. Give the search of the built-in provider the same clock.
+    /// </remarks>
+    public TimeProvider Time { get; init; } = TimeProvider.System;
 
     public IMemoryProvider BuiltIn => _builtIn;
 
@@ -171,7 +205,7 @@ public sealed partial class MemoryManager
         var all = Task.WhenAll(calls);
         try
         {
-            await all.WaitAsync(RecallBudget, cancellationToken).ConfigureAwait(false);
+            await all.WaitAsync(RecallBudget, Time, cancellationToken).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -215,6 +249,56 @@ public sealed partial class MemoryManager
     }
 
     /// <summary>
+    /// What the outside provider finds for a question the agent asked, best first, within
+    /// <see cref="SearchBudget"/>. Empty when there is no outside provider, it is not ready, it fails or it
+    /// is late; it throws only when <paramref name="cancellationToken"/> is cancelled.
+    /// </summary>
+    /// <remarks>
+    /// Items that are not trusted are returned too, marked: the agent asked. They go to a tool result,
+    /// never into the recalled block. The built-in provider is not asked here: the tools search the
+    /// app's own index themselves (<see cref="MergedSearch"/>).
+    /// </remarks>
+    public async Task<IReadOnlyList<RecalledItem>> SearchOutsideAsync(MemorySearchRequest request, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        var providers = Usable();
+        if (providers.Count < 2 || string.IsNullOrWhiteSpace(request.Query) || request.Limit <= 0)
+        {
+            return [];
+        }
+
+        var outside = providers[1];
+        var name = NameOf(outside);
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var stopToken = stop.Token;
+        // On another thread: a provider that blocks instead of awaiting must not hold the tool either.
+        var call = Task.Run(() => outside.SearchAsync(request, stopToken), CancellationToken.None);
+        try
+        {
+            return await call.WaitAsync(SearchBudget, Time, cancellationToken).ConfigureAwait(false) ?? [];
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            Forget(call);
+            throw;
+        }
+        catch (TimeoutException)
+        {
+            await stop.CancelAsync().ConfigureAwait(false);
+            Forget(call);
+            LogSearchSlow(_logger, name, (long)SearchBudget.TotalMilliseconds);
+            return [];
+        }
+#pragma warning disable CA1031 // A search the agent asked for goes on with the built-in results, whatever went wrong.
+        catch (Exception ex)
+#pragma warning restore CA1031
+        {
+            LogProviderFailed(_logger, name, "search", ex.GetType().Name);
+            return [];
+        }
+    }
+
+    /// <summary>
     /// Tells the providers that a turn has ended, in the background. It returns at once and never throws
     /// for what a provider does.
     /// </summary>
@@ -253,6 +337,7 @@ public sealed partial class MemoryManager
         {
             foreach (var answer in answers)
             {
+                // The one rule for every provider: an item not marked as trusted never enters the block.
                 if (position >= answer.Count || lines.Count == RecallLimit || answer[position] is not { Trusted: true } item)
                 {
                     continue;
@@ -362,8 +447,19 @@ public sealed partial class MemoryManager
             var name = NameOf(provider);
             try
             {
-                using var limit = new CancellationTokenSource(_syncTimeout);
-                await provider.SyncTurnAsync(turn, limit.Token).WaitAsync(_syncTimeout, CancellationToken.None).ConfigureAwait(false);
+                var wait = SyncLimitOf(provider);
+                // No timer of its own: the token is cancelled below, the moment the wait ends. With a timer
+                // of the same length the two raced, and a token disposed before its timer fired never told
+                // a provider still at work that nobody waits for it.
+                using var limit = new CancellationTokenSource();
+                try
+                {
+                    await provider.SyncTurnAsync(turn, limit.Token).WaitAsync(wait, CancellationToken.None).ConfigureAwait(false);
+                }
+                finally
+                {
+                    await limit.CancelAsync().ConfigureAwait(false);
+                }
             }
 #pragma warning disable CA1031 // Nobody waits for this work; a failure is logged and ends here.
             catch (Exception ex)
@@ -373,6 +469,17 @@ public sealed partial class MemoryManager
             }
         }
     }
+
+    /// <summary>
+    /// How long a turn's sync of <paramref name="provider"/> is waited for: its own limit, or
+    /// <see cref="DefaultSyncTimeout"/> for a provider that says none.
+    /// </summary>
+    /// <remarks>
+    /// A sync given up while the provider still works leaves its work half done: the memory kit would
+    /// store facts the app never checked. So a provider that needs longer is waited for as long.
+    /// </remarks>
+    internal static TimeSpan SyncLimitOf(IMemoryProvider provider) =>
+        provider is ITurnSyncLimit { TurnSyncLimit: var own } && own > TimeSpan.Zero ? own : DefaultSyncTimeout;
 
     /// <summary>The provider's name for a log line; a fixed word when the provider cannot say it.</summary>
     /// <remarks>A faulty provider must not be able to break the code that reports its fault.</remarks>
@@ -396,4 +503,7 @@ public sealed partial class MemoryManager
 
     [LoggerMessage(Level = LogLevel.Information, Message = "Memory provider {Provider} did not answer a recall within {BudgetMs} ms. The turn went on without it.")]
     private static partial void LogProviderSlow(ILogger logger, string provider, long budgetMs);
+
+    [LoggerMessage(Level = LogLevel.Information, Message = "Memory provider {Provider} did not answer a search within {BudgetMs} ms. The search went on without it.")]
+    private static partial void LogSearchSlow(ILogger logger, string provider, long budgetMs);
 }

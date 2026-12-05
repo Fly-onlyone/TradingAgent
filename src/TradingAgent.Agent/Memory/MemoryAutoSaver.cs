@@ -79,6 +79,12 @@ internal sealed record ProposedMemory(string Category, string Content, IReadOnly
 /// the newest messages whatever the cursor says, and those may have been written while saving was off.
 /// </para>
 /// <para>
+/// <b>Beside a memory service</b> that extracts facts from chats itself
+/// (<see cref="IChatFactExtraction"/>), chats are not read here: every pass moves the cursors to the
+/// end, as when saving is off, so a chat is never read by both. A closed trade is still read: the
+/// service never sees its lesson.
+/// </para>
+/// <para>
 /// Nothing is done when the app closes: services get about five seconds then, less than a model call
 /// takes. A chat cut off by an exit is picked up at the next start.
 /// </para>
@@ -94,7 +100,8 @@ public sealed partial class MemoryAutoSaver(
     EmbeddingIndexer indexer,
     ISettingsStore settings,
     TimeProvider time,
-    ILogger<MemoryAutoSaver> logger)
+    ILogger<MemoryAutoSaver> logger,
+    IChatFactExtraction extraction)
     : IBackgroundService, IMemoryAutoSave, IDisposable
 {
     /// <summary>The most messages of a chat given to the model, the newest ones.</summary>
@@ -177,12 +184,18 @@ public sealed partial class MemoryAutoSaver(
     /// against a fact in the word check.
     /// </summary>
     /// <remarks>
+    /// <para>
     /// The user writes "I", the fact says "the user". Counted, these two words would be two words
     /// that are never the user's, and a short fact in the user's own words ("The user watches SOL and
     /// ETH." for "I watch SOL and ETH.") would fall below <see cref="MinUserWords"/>. They carry no
     /// content, so leaving them out gives a stranger's sentence nothing.
+    /// </para>
+    /// <para>
+    /// Read by <see cref="Mem0.Mem0Service"/> as well, which checks the facts a memory service extracts by
+    /// the same rule. Never changed after it is built.
+    /// </para>
     /// </remarks>
-    private static readonly HashSet<string> _notCounted = new(StringComparer.Ordinal) { "the", "user" };
+    internal static readonly HashSet<string> NotCounted = new(StringComparer.Ordinal) { "the", "user" };
 
     private readonly Lock _sync = new();
 
@@ -297,6 +310,13 @@ public sealed partial class MemoryAutoSaver(
                 }
 
                 return 0;
+            }
+
+            if (extraction.ExtractsFromChats)
+            {
+                // The memory service reads every chat turn as it ends. What was said is passed over here,
+                // as when saving is off; a closed trade is still read below, as a request with its lesson.
+                chats.SkipUnread();
             }
 
             var saved = 0;
@@ -757,7 +777,7 @@ public sealed partial class MemoryAutoSaver(
     private bool Store(string chatId, ProposedMemory item, List<string> known, HashSet<string> own, MemoryOrigin origin)
     {
         // The guard against a stranger's sentence that an assistant's reply restated: see the remarks of the class.
-        if (!MemoryRun.RestsOn(item.Content, own, MinUserWords, _notCounted))
+        if (!MemoryRun.RestsOn(item.Content, own, MinUserWords, NotCounted))
         {
             return false;
         }
