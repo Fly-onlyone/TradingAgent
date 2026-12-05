@@ -4,6 +4,7 @@ using System.Text.Json;
 using Avalonia.Threading;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
+using TradingAgent.Agent.Atk;
 using TradingAgent.Agent.Knowledge;
 using TradingAgent.Agent.Runs;
 using TradingAgent.Data.Agent;
@@ -40,6 +41,7 @@ internal sealed partial class StrategiesViewModel : PageViewModel
     private readonly AgentRunner _runner;
     private readonly EmbeddingIndexer _indexer;
     private readonly StrategyDiscovery _discovery;
+    private readonly SessionWriteBlocks _blocks;
     private readonly AppNavigator _navigator;
     private readonly Action<Action> _post;
     private bool _loading;
@@ -50,6 +52,7 @@ internal sealed partial class StrategiesViewModel : PageViewModel
         AgentRunner runner,
         EmbeddingIndexer indexer,
         StrategyDiscovery discovery,
+        SessionWriteBlocks blocks,
         AppNavigator navigator,
         Action<Action>? post = null)
     {
@@ -58,6 +61,7 @@ internal sealed partial class StrategiesViewModel : PageViewModel
         _runner = runner;
         _indexer = indexer;
         _discovery = discovery;
+        _blocks = blocks;
         _navigator = navigator;
         _post = post ?? (action => Dispatcher.UIThread.Post(action));
         Reload();
@@ -128,6 +132,11 @@ internal sealed partial class StrategiesViewModel : PageViewModel
     }
 
     /// <summary>Starts a conversation in which the agent reads a strategy from the address or text given, and saves it.</summary>
+    /// <remarks>
+    /// The run reads a page or a text written by a stranger, so its session may not trade while it
+    /// lasts: the risk gate refuses, whatever the page tells the model. The block ends with the run,
+    /// because the conversation stays in Chat and what the user asks there afterwards is the user's.
+    /// </remarks>
     [RelayCommand(CanExecute = nameof(CanImport))]
     public void Import()
     {
@@ -141,9 +150,20 @@ internal sealed partial class StrategiesViewModel : PageViewModel
             + source;
         ImportText = string.Empty;
         Message = "The agent is reading it. The conversation is in Chat.";
+
+        // Blocked here, before the run is started, so that no turn of it can reach the exchange first.
+        _blocks.Block(session.Id, "A strategy import only reads and saves a strategy. It is not allowed to trade.");
         _ = Task.Run(async () =>
         {
-            await _runner.RunAsync(session.Id, prompt, CancellationToken.None).ConfigureAwait(false);
+            try
+            {
+                await _runner.RunAsync(session.Id, prompt, CancellationToken.None).ConfigureAwait(false);
+            }
+            finally
+            {
+                _blocks.Release(session.Id);
+            }
+
             _post(Reload);
         });
         _navigator.OpenChat(session.Id);

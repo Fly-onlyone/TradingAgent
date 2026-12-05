@@ -68,7 +68,9 @@ instruction, and the runs that read the most of it (discovery, imports) cannot t
 Both are agent runs, not separate machinery:
 
 - **Import** (Strategies page): a chat in which the agent reads the address or text given and saves
-  the strategy with `save_strategy` when its rules are clear.
+  the strategy with `save_strategy` when its rules are clear. The chat's session is blocked from
+  trading for as long as the import runs, and free again afterwards: the conversation stays in Chat,
+  and what the user asks there next is the user's own.
 - **Discovery** (`StrategyDiscovery`, off by default): on a schedule, or by hand, the agent looks in
   the collected news and on the web and saves what has clear rules. The run's session is blocked
   from trading ([[Scheduled Tasks]]); what it saved is marked as found by discovery.

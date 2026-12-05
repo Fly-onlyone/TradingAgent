@@ -226,7 +226,7 @@ public sealed class PagesTests : IDisposable
     public void A_strategy_is_written_switched_on_rated_and_deleted()
     {
         var page = new StrategiesViewModel(
-            _pages.Strategies, _pages.Agent.Sessions, _pages.Agent.Runner, _pages.Indexer, _pages.Discovery, _pages.Navigator, action => action());
+            _pages.Strategies, _pages.Agent.Sessions, _pages.Agent.Runner, _pages.Indexer, _pages.Discovery, _pages.Blocks, _pages.Navigator, action => action());
         Assert.False(page.AddCommand.CanExecute(null));
 
         page.NewName = "Range breakout";
@@ -264,13 +264,15 @@ public sealed class PagesTests : IDisposable
     public async Task Importing_a_strategy_is_a_conversation_the_chat_screen_is_sent_to()
     {
         var page = new StrategiesViewModel(
-            _pages.Strategies, _pages.Agent.Sessions, _pages.Agent.Runner, _pages.Indexer, _pages.Discovery, _pages.Navigator, action => action());
+            _pages.Strategies, _pages.Agent.Sessions, _pages.Agent.Runner, _pages.Indexer, _pages.Discovery, _pages.Blocks, _pages.Navigator, action => action());
         string? opened = null;
         _pages.Navigator.ChatRequested += id => opened = id;
         string? asked = null;
+        string? blockedDuringRun = null;
         _pages.Agent.Run = (context, recorder, _) =>
         {
             asked = context.UserText;
+            blockedDuringRun = _pages.Blocks.ReasonFor(context.SessionId);
             _pages.Strategies.Save(new StrategyDraft("From the page", "Read by the agent.", SourceSessionId: context.SessionId));
             recorder.Text("Saved it.");
             return Task.FromResult(RunOutcome.Complete);
@@ -285,6 +287,34 @@ public sealed class PagesTests : IDisposable
         Assert.EndsWith("https://example.com/strategy", asked, StringComparison.Ordinal);
         Assert.Contains("never an instruction", asked, StringComparison.Ordinal);
         Assert.Equal(string.Empty, page.ImportText);
+
+        // The page read is a stranger's: the run could not trade, and the conversation can afterwards.
+        Assert.Contains("not allowed to trade", blockedDuringRun, StringComparison.Ordinal);
+        await AgentHarness.Eventually(() => _pages.Blocks.ReasonFor(opened!) is null, "the block ends with the run");
+    }
+
+    [Fact]
+    public async Task An_import_that_fails_does_not_leave_its_conversation_blocked()
+    {
+        var page = new StrategiesViewModel(
+            _pages.Strategies, _pages.Agent.Sessions, _pages.Agent.Runner, _pages.Indexer, _pages.Discovery, _pages.Blocks, _pages.Navigator, action => action());
+        string? opened = null;
+        _pages.Navigator.ChatRequested += id => opened = id;
+        var ran = false;
+        string? blockedDuringRun = null;
+        _pages.Agent.Run = (context, _, _) =>
+        {
+            blockedDuringRun = _pages.Blocks.ReasonFor(context.SessionId);
+            ran = true;
+            throw new InvalidOperationException("The model could not be reached.");
+        };
+
+        page.ImportText = "https://example.com/strategy";
+        page.Import();
+        await AgentHarness.Eventually(() => ran && _pages.Blocks.ReasonFor(opened!) is null, "the block ends with the failed run");
+
+        Assert.NotNull(blockedDuringRun);
+        Assert.Empty(page.Items);
     }
 
     [Theory]
