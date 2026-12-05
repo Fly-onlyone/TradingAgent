@@ -17,7 +17,7 @@ public sealed class SettingsStoreTests
         Assert.True(store.GetValue(SettingKeys.OkxSandbox));
         Assert.Equal("anthropic", store.GetValue(SettingKeys.AgentProvider));
         Assert.Equal(10_000, store.GetValue(SettingKeys.AgentThinkingBudget));
-        Assert.Equal(0.5, store.GetValue(SettingKeys.AutoDiscoverMinConfidence));
+        Assert.Equal(2.0, store.GetValue(SettingKeys.RiskStopLossPercent));
         Assert.Empty(store.GetValue(SettingKeys.PatternMiningSymbols));
         Assert.Null(store.GetValue(SettingKeys.NewsCrawlLastRunAt));
     }
@@ -31,7 +31,7 @@ public sealed class SettingsStoreTests
         store.SetValue(SettingKeys.OkxSandbox, false);
         store.SetValue(SettingKeys.AgentModel, "opus");
         store.SetValue(SettingKeys.SessionRetentionDays, 14);
-        store.SetValue(SettingKeys.AutoDiscoverMinConfidence, 0.75);
+        store.SetValue(SettingKeys.RiskStopLossPercent, 0.75);
         store.SetValue(SettingKeys.PatternMiningSymbols, ["BTC-USDT", "ETH-USDT"]);
         store.SetValue(SettingKeys.NewsCrawlLastRunAt, 1_790_000_123_456);
 
@@ -40,7 +40,7 @@ public sealed class SettingsStoreTests
         Assert.False(reopened.GetValue(SettingKeys.OkxSandbox));
         Assert.Equal("opus", reopened.GetValue(SettingKeys.AgentModel));
         Assert.Equal(14, reopened.GetValue(SettingKeys.SessionRetentionDays));
-        Assert.Equal(0.75, reopened.GetValue(SettingKeys.AutoDiscoverMinConfidence));
+        Assert.Equal(0.75, reopened.GetValue(SettingKeys.RiskStopLossPercent));
         Assert.Equal(["BTC-USDT", "ETH-USDT"], reopened.GetValue(SettingKeys.PatternMiningSymbols));
         Assert.Equal(1_790_000_123_456, reopened.GetValue(SettingKeys.NewsCrawlLastRunAt));
     }

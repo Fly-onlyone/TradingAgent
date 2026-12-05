@@ -1,7 +1,9 @@
 using System.Collections.ObjectModel;
+using Avalonia.Threading;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using TradingAgent.Agent.Knowledge;
+using TradingAgent.Core.Memory;
 using TradingAgent.Data.Knowledge;
 
 namespace TradingAgent.App.ViewModels;
@@ -15,7 +17,34 @@ internal sealed class MemoryItemViewModel(Memory memory)
 
     public string Content => Source.Content;
 
+    public bool Pinned => Source.Pinned;
+
     public string When => Display.Time(Source.UpdatedAt);
+
+    /// <summary>Who wrote it, in words.</summary>
+    public string Origin => OriginWords(Source.Origin);
+
+    /// <summary>The time on the list line: when it was last changed, or, for a replaced memory, when it was replaced.</summary>
+    public string Line => Source.ReplacedAt is { } replaced ? $"Replaced {Display.Time(replaced)}" : $"Changed {When}";
+
+    /// <summary>Everything the list line leaves out, for the details.</summary>
+    public string Detail =>
+        Source.ReplacedAt is { } replaced
+            ? $"Source: {Origin}. Last changed {When}. Replaced {Display.Time(replaced)}."
+            : $"Source: {Origin}. Last changed {When}.";
+
+    /// <summary>The one place that says who wrote a memory; the list line and the details use it.</summary>
+    public static string OriginWords(MemoryOrigin origin) => origin switch
+    {
+        MemoryOrigin.User => "you",
+        MemoryOrigin.AgentChat => "the agent, in a chat",
+        MemoryOrigin.Trade => "a closed trade",
+        MemoryOrigin.Auto => "saved automatically",
+        MemoryOrigin.Provider => "the memory provider",
+        MemoryOrigin.Task => "a scheduled task",
+        MemoryOrigin.Consolidation => "nightly tidy-up",
+        _ => "unknown",
+    };
 }
 
 /// <summary>The Memory page: what the agent keeps between conversations, to read, correct, add and remove.</summary>
@@ -23,15 +52,23 @@ internal sealed partial class MemoryViewModel : PageViewModel
 {
     public const string AllCategories = "all";
 
+    /// <summary>The filter that shows the memories another one replaced, instead of a category.</summary>
+    public const string ReplacedFilter = "replaced";
+
     private const int ListLimit = 300;
 
     private readonly MemoryRepository _memories;
+    private readonly KnowledgeSearch _search;
     private readonly EmbeddingIndexer _indexer;
+    private readonly Action<Action> _post;
+    private int _version;
 
-    public MemoryViewModel(MemoryRepository memories, EmbeddingIndexer indexer)
+    public MemoryViewModel(MemoryRepository memories, KnowledgeSearch search, EmbeddingIndexer indexer, Action<Action>? post = null)
     {
         _memories = memories;
+        _search = search;
         _indexer = indexer;
+        _post = post ?? (action => Dispatcher.UIThread.Post(action));
         Reload();
     }
 
@@ -39,19 +76,24 @@ internal sealed partial class MemoryViewModel : PageViewModel
 
     public ObservableCollection<MemoryItemViewModel> Items { get; } = [];
 
-    public IReadOnlyList<string> Filters { get; } = [AllCategories, .. MemoryRepository.Categories];
+    public IReadOnlyList<string> Filters { get; } = [AllCategories, .. MemoryRepository.Categories, ReplacedFilter];
 
     public IReadOnlyList<string> Categories { get; } = MemoryRepository.Categories;
+
+    /// <summary>The latest refresh of the list. A search runs off the UI thread; a test waits for this.</summary>
+    public Task Settled { get; private set; } = Task.CompletedTask;
 
     /// <summary>Words to look for. Empty lists the newest.</summary>
     [ObservableProperty]
     public partial string Query { get; set; } = string.Empty;
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ShowingReplaced), nameof(EmptyTitle), nameof(EmptyText))]
     public partial string Filter { get; set; } = AllCategories;
 
     [ObservableProperty]
-    [NotifyCanExecuteChangedFor(nameof(SaveCommand), nameof(DeleteCommand))]
+    [NotifyPropertyChangedFor(nameof(PinLabel))]
+    [NotifyCanExecuteChangedFor(nameof(SaveCommand), nameof(DeleteCommand), nameof(TogglePinCommand), nameof(RestoreCommand))]
     public partial MemoryItemViewModel? Selected { get; set; }
 
     /// <summary>The text in the form: of the chosen memory, or of a new one.</summary>
@@ -65,13 +107,40 @@ internal sealed partial class MemoryViewModel : PageViewModel
     [ObservableProperty]
     public partial string Count { get; set; } = string.Empty;
 
+    /// <summary>Why the last text was not stored. Empty when it was.</summary>
+    [ObservableProperty]
+    public partial string Message { get; set; } = string.Empty;
+
+    /// <summary>True while the list shows the replaced memories. Nothing can be added, changed or pinned then.</summary>
+    public bool ShowingReplaced => Filter == ReplacedFilter;
+
+    /// <summary>What pressing the pin button does to the chosen memory.</summary>
+    public string PinLabel => Selected?.Pinned == true ? "Unpin" : "Pin";
+
+    public string EmptyTitle => ShowingReplaced ? "Nothing replaced" : "Nothing remembered";
+
+    public string EmptyText => ShowingReplaced
+        ? "A memory that another one replaced waits here until you restore it."
+        : "The agent saves memories by itself while you talk. You can also write one on the right.";
+
     public override void Activate() => Reload();
 
     /// <summary>Saves the form as a new memory.</summary>
-    [RelayCommand(CanExecute = nameof(HasContent))]
+    [RelayCommand(CanExecute = nameof(CanAdd))]
     public void Add()
     {
-        _memories.Add(Category, Content);
+        try
+        {
+            _memories.Add(Category, Content, MemoryOrigin.User);
+        }
+        catch (MemoryRefusedException ex)
+        {
+            // The form keeps the text, so that it can be corrected.
+            Message = ex.Message;
+            return;
+        }
+
+        Message = string.Empty;
         _indexer.Request();
         Content = string.Empty;
         Selected = null;
@@ -84,13 +153,23 @@ internal sealed partial class MemoryViewModel : PageViewModel
     {
         if (Selected is { } item)
         {
-            _memories.Update(item.Source.Id, Category, Content);
+            try
+            {
+                _memories.Update(item.Source.Id, Category, Content);
+            }
+            catch (MemoryRefusedException ex)
+            {
+                Message = ex.Message;
+                return;
+            }
+
+            Message = string.Empty;
             _indexer.Request();
             Reload();
         }
     }
 
-    [RelayCommand(CanExecute = nameof(HasSelection))]
+    [RelayCommand(CanExecute = nameof(CanChange))]
     public void Delete()
     {
         if (Selected is { } item)
@@ -98,19 +177,57 @@ internal sealed partial class MemoryViewModel : PageViewModel
             _memories.Delete(item.Source.Id);
             Selected = null;
             Content = string.Empty;
+            Message = string.Empty;
             Reload();
         }
     }
 
-    private bool HasContent() => !string.IsNullOrWhiteSpace(Content);
+    /// <summary>Pins the chosen memory, or takes the pin away.</summary>
+    [RelayCommand(CanExecute = nameof(CanChange))]
+    public void TogglePin()
+    {
+        if (Selected is { } item)
+        {
+            _memories.SetPinned(item.Source.Id, !item.Source.Pinned);
+            Reload();
+        }
+    }
 
-    private bool HasSelection() => Selected is not null;
+    /// <summary>Puts the chosen replaced memory back in use.</summary>
+    [RelayCommand(CanExecute = nameof(CanRestore))]
+    public void Restore()
+    {
+        if (Selected is { } item)
+        {
+            _memories.Restore(item.Source.Id);
+            Selected = null;
+            Reload();
+        }
+    }
 
-    private bool CanSave() => HasSelection() && HasContent();
+    private bool CanAdd() => !ShowingReplaced && !string.IsNullOrWhiteSpace(Content);
+
+    private bool CanChange() => !ShowingReplaced && Selected is not null;
+
+    private bool CanSave() => CanChange() && !string.IsNullOrWhiteSpace(Content);
+
+    private bool CanRestore() => ShowingReplaced && Selected is not null;
 
     partial void OnQueryChanged(string value) => Reload();
 
-    partial void OnFilterChanged(string value) => Reload();
+    partial void OnFilterChanged(string value)
+    {
+        // A memory of the other view is not chosen any more, and the form belongs to this view only.
+        Selected = null;
+        Content = string.Empty;
+        Message = string.Empty;
+        AddCommand.NotifyCanExecuteChanged();
+        SaveCommand.NotifyCanExecuteChanged();
+        DeleteCommand.NotifyCanExecuteChanged();
+        TogglePinCommand.NotifyCanExecuteChanged();
+        RestoreCommand.NotifyCanExecuteChanged();
+        Reload();
+    }
 
     partial void OnSelectedChanged(MemoryItemViewModel? value)
     {
@@ -121,12 +238,64 @@ internal sealed partial class MemoryViewModel : PageViewModel
         }
     }
 
-    private void Reload()
+    private void Reload() => Settled = ReloadAsync();
+
+    /// <summary>
+    /// Fills the list. The plain lists are read at once; a search runs off the UI thread, and the answer
+    /// of an older search is dropped when a newer one was asked for meanwhile.
+    /// </summary>
+    private Task ReloadAsync()
     {
-        var category = Filter == AllCategories ? null : Filter;
-        var found = string.IsNullOrWhiteSpace(Query)
-            ? _memories.List(category, ListLimit)
-            : [.. _memories.Search(Query, ListLimit).Where(memory => category is null || memory.Category == category)];
+        var version = ++_version;
+        var category = Filter is AllCategories or ReplacedFilter ? null : Filter;
+        if (ShowingReplaced)
+        {
+            var replaced = _memories.ListReplaced(ListLimit)
+                .Where(memory => string.IsNullOrWhiteSpace(Query) || memory.Content.Contains(Query.Trim(), StringComparison.OrdinalIgnoreCase));
+            Show([.. replaced]);
+            return Task.CompletedTask;
+        }
+
+        if (string.IsNullOrWhiteSpace(Query))
+        {
+            Show(_memories.List(category, ListLimit));
+            return Task.CompletedTask;
+        }
+
+        return SearchAsync(Query, category, version);
+    }
+
+    private async Task SearchAsync(string query, string? category, int version)
+    {
+        var found = await Task.Run(() => FindAsync(query, category)).ConfigureAwait(false);
+        _post(() =>
+        {
+            if (version == _version)
+            {
+                Show(found);
+            }
+        });
+    }
+
+    /// <summary>The ranked search of the agent, over memories only: by words, meaning, tags and category.</summary>
+    private async Task<IReadOnlyList<Memory>> FindAsync(string query, string? category)
+    {
+        var kinds = KnowledgeIndex.Kinds.Where(kind => kind.Name == "agent_memory").ToList();
+        var hits = await _search.SearchAsync(kinds, query, ListLimit, CancellationToken.None).ConfigureAwait(false);
+        var found = new List<Memory>();
+        foreach (var hit in hits)
+        {
+            if (_memories.Get(hit.Id) is { } memory && (category is null || memory.Category == category))
+            {
+                found.Add(memory);
+            }
+        }
+
+        return found;
+    }
+
+    private void Show(IReadOnlyList<Memory> found)
+    {
         var keep = Selected?.Source.Id;
         Items.Clear();
         foreach (var memory in found)
@@ -134,7 +303,8 @@ internal sealed partial class MemoryViewModel : PageViewModel
             Items.Add(new MemoryItemViewModel(memory));
         }
 
-        Count = Items.Count == 1 ? "1 memory" : $"{Items.Count} memories";
+        var noun = ShowingReplaced ? "replaced memor" : "memor";
+        Count = Items.Count == 1 ? $"1 {noun}y" : $"{Items.Count} {noun}ies";
         if (keep is not null)
         {
             Selected = Items.FirstOrDefault(item => item.Source.Id == keep);

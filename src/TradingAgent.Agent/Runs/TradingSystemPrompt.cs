@@ -106,13 +106,17 @@ public sealed class TradingSystemPrompt(ISettingsStore settings, MemoryRepositor
             """;
     }
 
-    /// <summary>The newest memories, so that the model knows them without asking. Empty when there are none.</summary>
+    /// <summary>
+    /// The memories the user pinned and then the newest, twelve in all, so that the model knows them
+    /// without asking. Empty when there are none.
+    /// </summary>
+    /// <remarks>The order is the list's: <c>MemoryRepository.List</c> puts pinned memories first.</remarks>
     private string Remembered()
     {
         var newest = memories?.List(null, 12) ?? [];
         return newest.Count == 0
             ? string.Empty
-            : "\n\n## What you remember\nFrom earlier conversations, newest first. `search_memory` finds more.\n"
+            : "\n\n## What you remember\nFrom earlier conversations: what the user pinned first, then the newest. `search_memory` finds more.\n"
               + string.Join('\n', newest.Select(memory => $"- ({memory.Category}) {memory.Content.ReplaceLineEndings(" ")}"));
     }
 

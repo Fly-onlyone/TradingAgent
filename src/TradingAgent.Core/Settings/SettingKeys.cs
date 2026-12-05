@@ -91,10 +91,7 @@ public static class SettingKeys
     // Strategy auto-discovery
     public static readonly SettingKey<bool> AutoDiscoverEnabled = new("auto_discover.enabled", false, Json.Boolean);
     public static readonly SettingKey<int> AutoDiscoverIntervalHours = new("auto_discover.interval_hours", 6, Json.Int32);
-    public static readonly SettingKey<double> AutoDiscoverMinConfidence = new("auto_discover.min_confidence", 0.5, Json.Double);
-    public static readonly SettingKey<int> AutoDiscoverMaxSources = new("auto_discover.max_sources", 30, Json.Int32);
     public static readonly SettingKey<int> AutoDiscoverMaxCandidates = new("auto_discover.max_candidates", 20, Json.Int32);
-    public static readonly SettingKey<int> AutoDiscoverMaxParallelExtractions = new("auto_discover.max_parallel_extractions", 4, Json.Int32);
     public static readonly SettingKey<long?> AutoDiscoverLastRunAt = new("auto_discover.last_run_at", null, Json.NullableInt64);
 
     // Pattern mining

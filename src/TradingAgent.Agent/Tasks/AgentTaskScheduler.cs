@@ -161,7 +161,7 @@ public sealed partial class AgentTaskScheduler(
             }
 
             await _oneAtATime.WaitAsync(cancellationToken).ConfigureAwait(false);
-            var session = sessions.Create(SessionKind.TaskRun, $"Task: {task.Name}");
+            var session = sessions.Create(SessionKind.TaskRun, $"Task: {task.Name}", purpose: SessionPurpose.Task);
             try
             {
                 if (!task.TradingEnabled)

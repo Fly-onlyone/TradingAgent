@@ -33,7 +33,8 @@ tags: [desktop, data]
 - Every message passes `Redactor` (`src/TradingAgent.Core/Logging/Redactor.cs`) before any sink:
   keys and tokens are masked, and the user-profile path becomes `%USERPROFILE%`.
 - Warnings and errors are also written to the `logs` table in batches (50 records or 5 seconds).
-- `RetentionService` deletes log rows older than 30 days, at start and daily.
+- `RetentionService` deletes log rows older than 30 days, at start and daily. The same run deletes
+  memories whose time is up and memories replaced more than 30 days ago.
 
 ## Gotchas
 

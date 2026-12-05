@@ -16,7 +16,7 @@
           <Grid ColumnDefinitions="*,200,Auto" ColumnSpacing="8" Margin="0,0,0,12">
             <TextBox Classes="small" Text="{Binding Query}" PlaceholderText="Search what the agent remembers"
                      AutomationProperties.Name="Search memories" />
-            <ComboBox Classes="small" Grid.Column="1" HorizontalAlignment="Stretch" c:Field.Label="Category"
+            <ComboBox Classes="small" Grid.Column="1" HorizontalAlignment="Stretch" c:Field.Label="Show"
                       ItemsSource="{Binding Filters}" SelectedItem="{Binding Filter}" AutomationProperties.Name="Category filter" />
             <TextBlock Grid.Column="2" Classes="body2 secondary" VerticalAlignment="Center" Margin="4,0,0,0" Text="{Binding Count}" />
           </Grid>
@@ -30,7 +30,10 @@
                   <StackPanel Spacing="6">
                     <StackPanel Orientation="Horizontal" Spacing="10">
                       <c:Chip Classes="outlined small primary" Content="{Binding Category}" />
-                      <TextBlock Classes="caption secondary" VerticalAlignment="Center" Text="{Binding When}" />
+                      <PathIcon Width="14" Height="14" VerticalAlignment="Center" Foreground="{DynamicResource PrimaryBrush}"
+                                Data="{StaticResource IconPushPin}" IsVisible="{Binding Pinned}" />
+                      <TextBlock Classes="caption secondary" VerticalAlignment="Center" Text="{Binding Line}" />
+                      <TextBlock Classes="caption secondary" VerticalAlignment="Center" Text="{Binding Origin, StringFormat='from {0}'}" />
                     </StackPanel>
                     <TextBlock Classes="body2" TextWrapping="Wrap" Text="{Binding Content}" />
                   </StackPanel>
@@ -39,30 +42,53 @@
             </ListBox>
             <c:EmptyState IsVisible="{Binding !Items.Count}"
                           Icon="{StaticResource IconPsychology}"
-                          Title="Nothing remembered"
-                          Description="The agent saves memories by itself while you talk. You can also write one on the right." />
+                          Title="{Binding EmptyTitle}"
+                          Description="{Binding EmptyText}" />
           </Panel>
         </Grid>
       </c:Card>
 
       <c:Card Grid.Column="1" Padding="16,16,16,24" VerticalAlignment="Top" m:Enter.Kind="Reveal" m:Enter.Delay="0.1">
-        <StackPanel Spacing="16">
-          <StackPanel Orientation="Horizontal" Spacing="8">
-            <PathIcon VerticalAlignment="Center" Foreground="{DynamicResource PrimaryBrush}" Data="{StaticResource IconEdit}" />
-            <TextBlock Classes="h6" Text="Add or correct" />
+        <Panel>
+          <StackPanel Spacing="16" IsVisible="{Binding !ShowingReplaced}">
+            <StackPanel Orientation="Horizontal" Spacing="8">
+              <PathIcon VerticalAlignment="Center" Foreground="{DynamicResource PrimaryBrush}" Data="{StaticResource IconEdit}" />
+              <TextBlock Classes="h6" Text="Add or correct" />
+            </StackPanel>
+            <TextBlock Classes="body2 secondary" TextWrapping="Wrap"
+                       Text="The agent saves memories by itself while you talk. Choose one to correct or remove it, or write a new one here." />
+            <TextBlock Classes="caption secondary" TextWrapping="Wrap" Text="{Binding Selected.Detail}"
+                       IsVisible="{Binding Selected, Converter={x:Static ObjectConverters.IsNotNull}}" />
+            <ComboBox HorizontalAlignment="Stretch" c:Field.Label="Category" ItemsSource="{Binding Categories}" SelectedItem="{Binding Category}"
+                      AutomationProperties.Name="Category" />
+            <TextBox Text="{Binding Content}" AcceptsReturn="True" TextWrapping="Wrap" Height="200" MaxLength="2000" VerticalContentAlignment="Top"
+                     PlaceholderText="One fact, in a full sentence." AutomationProperties.Name="Memory text" />
+            <WrapPanel>
+              <Button Classes="contained" Margin="0,0,8,8" Content="Add as new" Command="{Binding AddCommand}" />
+              <Button Classes="outlined" Margin="0,0,8,8" Content="Save changes" Command="{Binding SaveCommand}" />
+              <Button Classes="outlined" Margin="0,0,8,8" Content="{Binding PinLabel}" Command="{Binding TogglePinCommand}"
+                      AutomationProperties.Name="Pin or unpin the memory" />
+              <Button Classes="outlined error" Margin="0,0,0,8" Content="Delete" Command="{Binding DeleteCommand}" />
+            </WrapPanel>
+            <TextBlock Classes="caption secondary" TextWrapping="Wrap"
+                       Text="A pinned memory comes first in what the agent is told at the start of a conversation, and does not fade with age." />
+            <c:Alert Severity="Warning" Content="{Binding Message}"
+                     IsVisible="{Binding Message, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
           </StackPanel>
-          <TextBlock Classes="body2 secondary" TextWrapping="Wrap"
-                     Text="The agent saves memories by itself while you talk. Choose one to correct or remove it, or write a new one here." />
-          <ComboBox HorizontalAlignment="Stretch" c:Field.Label="Category" ItemsSource="{Binding Categories}" SelectedItem="{Binding Category}"
-                    AutomationProperties.Name="Category" />
-          <TextBox Text="{Binding Content}" AcceptsReturn="True" TextWrapping="Wrap" Height="200" MaxLength="2000" VerticalContentAlignment="Top"
-                   PlaceholderText="One fact, in a full sentence." AutomationProperties.Name="Memory text" />
-          <WrapPanel>
-            <Button Classes="contained" Margin="0,0,8,8" Content="Add as new" Command="{Binding AddCommand}" />
-            <Button Classes="outlined" Margin="0,0,8,8" Content="Save changes" Command="{Binding SaveCommand}" />
-            <Button Classes="outlined error" Margin="0,0,0,8" Content="Delete" Command="{Binding DeleteCommand}" />
-          </WrapPanel>
-        </StackPanel>
+          <StackPanel Spacing="16" IsVisible="{Binding ShowingReplaced}">
+            <StackPanel Orientation="Horizontal" Spacing="8">
+              <PathIcon VerticalAlignment="Center" Foreground="{DynamicResource PrimaryBrush}" Data="{StaticResource IconHistory}" />
+              <TextBlock Classes="h6" Text="Replaced memories" />
+            </StackPanel>
+            <TextBlock Classes="body2 secondary" TextWrapping="Wrap"
+                       Text="Another memory took the place of these, so the agent no longer reads them. Choose one and restore it if the replacement was wrong." />
+            <TextBlock Classes="caption secondary" TextWrapping="Wrap" Text="{Binding Selected.Detail}"
+                       IsVisible="{Binding Selected, Converter={x:Static ObjectConverters.IsNotNull}}" />
+            <TextBlock Classes="body2" TextWrapping="Wrap" Text="{Binding Selected.Content}"
+                       IsVisible="{Binding Selected, Converter={x:Static ObjectConverters.IsNotNull}}" />
+            <Button Classes="contained" HorizontalAlignment="Left" Content="Restore" Command="{Binding RestoreCommand}" />
+          </StackPanel>
+        </Panel>
       </c:Card>
     </Grid>
   </Grid>

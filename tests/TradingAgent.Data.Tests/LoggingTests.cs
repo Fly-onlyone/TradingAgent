@@ -2,6 +2,7 @@ using System.Text.Json;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using TradingAgent.Data.Agent;
+using TradingAgent.Data.Knowledge;
 using TradingAgent.Data.Logging;
 using Xunit;
 
@@ -122,6 +123,7 @@ public sealed class LoggingTests
         using var retention = new RetentionService(
             repository,
             new AgentSessionRepository(temp.Database, _time),
+            new MemoryRepository(temp.Database, _time),
             new SqliteSettingsStore(temp.Database, _time, NullLogger<SqliteSettingsStore>.Instance),
             _time,
             NullLogger<RetentionService>.Instance);

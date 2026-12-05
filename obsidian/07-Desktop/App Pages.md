@@ -126,9 +126,16 @@ The charts cannot be scrolled and have no crosshair.
 | Tasks      | The tasks in a card on the left. For the chosen one: a bar of actions, four tiles (runs, success rate, next run, last run) and the form in three tabs: General, Schedule, Trading |
 | Strategies | The library on the left; the chosen strategy, "Read a strategy" and "Write one yourself" as cards |
 | Knowledge  | Search and results in one card, "Search by meaning" beside it                            |
-| Memory     | Search, category filter and the memories in one card, "Add or correct" beside it         |
+| Memory     | Search, a filter (a category, or "replaced") and the memories in one card, "Add or correct" beside it |
 | News       | The articles and the chosen one on the left, the sources with their switches on the right |
 
+The Memory page searches with `KnowledgeSearch` (memories only), so it finds by words, meaning, tags
+and category like the agent; the search runs off the UI thread and a newer search wins over an older
+one that ends late (`MemoryViewModel.Settled` is what a test waits for). Each row says who wrote the
+memory (`MemoryItemViewModel.OriginWords`) and carries a pin mark; "Pin" / "Unpin" pins the chosen
+one, and pinned memories come first in the list. The filter value "replaced" lists the memories
+another one replaced, with the time of the replacement and a "Restore" button; add, save, delete and
+pin are off there.
 The old Tasks page had one task; this app has many, so the list is new. Its tile for the success
 rate was a ring and the one for the next run counted down; here both are figures.
 

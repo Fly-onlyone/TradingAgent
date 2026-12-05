@@ -7,6 +7,7 @@ using CommunityToolkit.Mvvm.Input;
 using TradingAgent.Agent.Atk;
 using TradingAgent.Agent.Knowledge;
 using TradingAgent.Agent.Runs;
+using TradingAgent.Core.Agent;
 using TradingAgent.Data.Agent;
 using TradingAgent.Data.Knowledge;
 
@@ -141,7 +142,7 @@ internal sealed partial class StrategiesViewModel : PageViewModel
     public void Import()
     {
         var source = ImportText.Trim();
-        var session = _sessions.Create(title: "Import a strategy");
+        var session = _sessions.Create(title: "Import a strategy", purpose: SessionPurpose.Import);
         var prompt =
             "Read the trading strategy in what follows. When it is a web address, read the page with fetch_url first. "
             + "When it holds a strategy with clear rules (when to enter, when to exit, how much to risk), save it with save_strategy, "

@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Globalization;
 using System.Text.RegularExpressions;
 
@@ -14,6 +15,12 @@ namespace TradingAgent.Core.Logging;
 public static partial class Redactor
 {
     private const string JwtMarker = "<jwt:redacted>";
+
+    private static readonly SearchValues<char> _hexDigits = SearchValues.Create("0123456789abcdefABCDEF");
+
+    // The alphabet LongCredentialPattern accepts as a value.
+    private static readonly SearchValues<char> _keyCharacters =
+        SearchValues.Create("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=_-");
 
     private static readonly string? _userProfile = NormalizeProfile(
         Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
@@ -47,6 +54,120 @@ public static partial class Redactor
         return result;
     }
 
+    /// <summary>True when <paramref name="text"/> holds something <see cref="Redact(string?)"/> treats as a credential.</summary>
+    /// <remarks>
+    /// The same patterns as the redaction, read more strictly. Redacting one word too many in a log
+    /// costs nothing; refusing a sentence a person wants kept does. So a keyword alone is not enough:
+    /// <list type="bullet">
+    /// <item>"token", "sign" and "bearer" are ordinary words where people talk about coins ("the token
+    /// Chainlink", "a bearer instrument"). After them only a value that looks generated counts.</item>
+    /// <item>The other keywords name a secret and nothing else. After them a value that is assigned
+    /// ("password: abc") counts whatever it looks like.</item>
+    /// </list>
+    /// </remarks>
+    public static bool ContainsCredential(string? text)
+    {
+        if (string.IsNullOrEmpty(text))
+        {
+            return false;
+        }
+
+        if (JwtPattern().IsMatch(text))
+        {
+            return true;
+        }
+
+        foreach (Match match in BearerPattern().Matches(text))
+        {
+            if (LooksGenerated(match.ValueSpan[match.Groups[1].Length..]))
+            {
+                return true;
+            }
+        }
+
+        foreach (Match match in LongCredentialPattern().Matches(text))
+        {
+            var keyword = match.Groups[1];
+            var value = match.Groups[2];
+            var separator = text.AsSpan(keyword.Index + keyword.Length, value.Index - keyword.Index - keyword.Length);
+            if (LooksGenerated(value.ValueSpan) || (NamesOnlyASecret(keyword.ValueSpan) && separator.ContainsAny(':', '=')))
+            {
+                return true;
+            }
+        }
+
+        foreach (Match match in AssignedCredentialPattern().Matches(text))
+        {
+            if (NamesOnlyASecret(match.Groups[1].ValueSpan) || LooksGenerated(match.Groups[2].ValueSpan))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool NamesOnlyASecret(ReadOnlySpan<char> keyword) =>
+        !keyword.Equals("token", StringComparison.OrdinalIgnoreCase)
+        && !keyword.StartsWith("sign", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// True for a value a program made: long, or letters and digits mixed through each other.
+    /// A ticker changes between letters and digits once or twice ("1000SATS-USDT-SWAP"); a key does all the time.
+    /// </summary>
+    /// <remarks>
+    /// A contract address ("the token 0x6982...1933") is as mixed as a key, and is public. Only the
+    /// 40-digit form is let through: 64 hex digits can be a private key.
+    /// </remarks>
+    private static bool LooksGenerated(ReadOnlySpan<char> value)
+    {
+        const int MinLength = 8;
+        const int LongEnough = 32;
+        const int MinSwitches = 3;
+        const int AddressDigits = 40;
+
+        value = value.TrimEnd(".,;:!?)]");
+        if (value.Length < MinLength)
+        {
+            return false;
+        }
+
+        if (value.StartsWith("0x", StringComparison.OrdinalIgnoreCase)
+            && value.Length == AddressDigits + 2
+            && !value[2..].ContainsAnyExcept(_hexDigits))
+        {
+            return false;
+        }
+
+        // A long address of a web page is not a key; a long run of key characters is.
+        if (value.Length >= LongEnough && !value.ContainsAnyExcept(_keyCharacters))
+        {
+            return true;
+        }
+
+        var switches = 0;
+        var lastWasDigit = false;
+        var seen = false;
+        foreach (var character in value)
+        {
+            if (!char.IsAsciiLetterOrDigit(character))
+            {
+                continue;
+            }
+
+            var isDigit = char.IsAsciiDigit(character);
+            if (seen && isDigit != lastWasDigit)
+            {
+                switches++;
+            }
+
+            lastWasDigit = isDigit;
+            seen = true;
+        }
+
+        return switches >= MinSwitches;
+    }
+
     private static string? NormalizeProfile(string? path)
     {
         var trimmed = path?.TrimEnd('\\', '/');
@@ -68,6 +189,6 @@ public static partial class Redactor
 
     // The same keywords with an explicit assignment and a value of any length or alphabet: password=abc
     [GeneratedRegex(
-        @"(?i)(?<![A-Za-z])(api[_-]?key|secret[_-]?key|passphrase|password|token)\s*[:=]\s*[""']?(?!<redacted|<jwt:redacted>)[^\s""',;]+")]
+        @"(?i)(?<![A-Za-z])(api[_-]?key|secret[_-]?key|passphrase|password|token)\s*[:=]\s*[""']?(?!<redacted|<jwt:redacted>)([^\s""',;]+)")]
     private static partial Regex AssignedCredentialPattern();
 }

@@ -93,4 +93,46 @@ public sealed class RedactorTests
     {
         Assert.Equal(string.Empty, Redactor.Redact(input, userProfile: null));
     }
+
+    [Theory]
+    [InlineData("api_key=\"abcdabcdabcdab\" loading config")]
+    [InlineData("\"passphrase\": \"abcdabcdabcdab\"")]
+    [InlineData("password=abc")]
+    [InlineData("--token a1b2c3d4e5f6a1b2")]
+    [InlineData("token: a1b2c3d4e5f6a1b2")]
+    [InlineData("sign=a1b2c3d4e5f6a1b2&ts=1")]
+    [InlineData("Authorization: Bearer a1b2c3d4e5f6a1b2")]
+    [InlineData("token abcdefghijklmnopqrstuvwxyzabcdefgh")]
+    // 64 hex digits can be a private key; only the 40 of an address are let through.
+    [InlineData("token: 0x00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff")]
+    public void A_credential_is_recognized(string input)
+    {
+        Assert.True(Redactor.ContainsCredential(input));
+    }
+
+    [Theory]
+    // Redacted in a log, where one word too many costs nothing; not called a credential.
+    [InlineData("--token abcdabcdabcd")]
+    [InlineData("token: SOL")]
+    [InlineData("the governance token Chainlink")]
+    [InlineData("the token 1000SATS-USDT-SWAP")]
+    [InlineData("the token 0x6982508145454Ce325dDbE47a25d4ec3d2311933 (PEPE).")]
+    [InlineData("token: 0x6982508145454Ce325dDbE47a25d4ec3d2311933.")]
+    [InlineData("token: https://www.example.com/en/coins/chainlink-and-friends")]
+    [InlineData("a bearer instrument")]
+    [InlineData("a sign: breakout ahead")]
+    [InlineData("the password protected page")]
+    [InlineData("BTC closed above 68,400 on 2026-11-23.")]
+    [InlineData("")]
+    [InlineData(null)]
+    public void An_ordinary_word_after_a_keyword_is_not_a_credential(string? input)
+    {
+        Assert.False(Redactor.ContainsCredential(input));
+    }
+
+    [Fact]
+    public void A_jwt_is_a_credential()
+    {
+        Assert.True(Redactor.ContainsCredential($"session {_jwt}"));
+    }
 }

@@ -1,6 +1,7 @@
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Logging;
 using TradingAgent.Core;
+using TradingAgent.Core.Memory;
 using TradingAgent.Data.Admin;
 using TradingAgent.Data.Knowledge;
 using TradingAgent.Data.Logging;
@@ -146,9 +147,9 @@ public sealed class AdminStoreTests : IDisposable
     public void A_backup_is_restored_at_the_next_start_and_the_replaced_database_is_kept()
     {
         var memories = new MemoryRepository(_database, _time);
-        memories.Add("general", "In the backup.");
+        memories.Add("general", "In the backup.", MemoryOrigin.User);
         var backup = _admin.BackUp();
-        memories.Add("general", "After the backup.");
+        memories.Add("general", "After the backup.", MemoryOrigin.User);
         Assert.Equal(backup.Path, Assert.Single(_admin.Backups()).Path);
         Assert.Null(_admin.PendingRestore);
 
@@ -215,8 +216,8 @@ public sealed class AdminStoreTests : IDisposable
     public void A_kind_of_data_is_deleted_as_a_whole_and_nothing_else_is()
     {
         var memories = new MemoryRepository(_database, _time);
-        memories.Add("general", "One.");
-        memories.Add("general", "Two.");
+        memories.Add("general", "One.", MemoryOrigin.User);
+        memories.Add("general", "Two.", MemoryOrigin.User);
         new StrategyRepository(_database, _time).Save(new StrategyDraft("Kept", "Not deleted."));
 
         Assert.Equal(2, _admin.Categories().Single(category => category.Key == "memories").Rows);

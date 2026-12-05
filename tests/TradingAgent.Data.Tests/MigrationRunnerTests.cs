@@ -31,6 +31,74 @@ public sealed class MigrationRunnerTests
     }
 
     [Fact]
+    public void A_database_of_version_two_gets_purposes_origins_and_a_wider_memory_index()
+    {
+        using var temp = new TempDatabase(initialize: false);
+        using (var connection = temp.Database.Open())
+        {
+            Assert.Equal(2, MigrationRunner.Apply(connection, [.. MigrationRunner.LoadEmbedded().Take(2)]));
+        }
+
+        // Written the way version 2 of the app wrote them. Ids: s = session, m = memory, k = strategy.
+        temp.Execute(
+            """
+            INSERT INTO agent_sessions (id, session_kind, title, started_at) VALUES
+                ('s00000000000000000000001', 'chat', 'About leverage', 1),
+                ('s00000000000000000000002', 'task_run', 'Task: Morning review', 1),
+                ('s00000000000000000000003', 'task_run', 'Strategy discovery', 1),
+                ('s00000000000000000000004', 'chat', 'Import a strategy', 1);
+            INSERT INTO strategy_discovery_cycles (id, explorer_session_id, started_at) VALUES
+                ('c00000000000000000000001', 's00000000000000000000003', 1),
+                ('c00000000000000000000002', NULL, 1);
+
+            INSERT INTO agent_memories (id, category, content, tags, session_id, created_at, updated_at) VALUES
+                ('m00000000000000000000001', 'preference', 'Typed on the Memory page.', '["solana"]', NULL, 1, 1),
+                ('m00000000000000000000002', 'general', 'Saved in a chat.', '[]', 's00000000000000000000001', 1, 1),
+                ('m00000000000000000000003', 'general', 'Saved by a task.', '[]', 's00000000000000000000002', 1, 1),
+                ('m00000000000000000000004', 'general', 'Saved by a discovery.', '[]', 's00000000000000000000003', 1, 1),
+                ('m00000000000000000000005', 'watchlist', 'Saved by an import.', '[]', 's00000000000000000000004', 1, 1);
+            -- A task memory whose session was deleted since.
+            INSERT INTO agent_memories (id, category, content, tags, session_id, source, created_at, updated_at) VALUES
+                ('m00000000000000000000006', 'general', 'Saved by a task, session gone.', '[]', NULL, 'task', 1, 1);
+            INSERT INTO vectors (kind, item_id, embedder, hash, dim, data, updated_at)
+            VALUES ('agent_memory', 'm00000000000000000000001', 'test', 'h', 1, x'00000000', 1);
+
+            INSERT INTO strategy_knowledge (id, name, description, entry_rules, exit_rules, risk_params, source_session_id, created_at, updated_at) VALUES
+                ('k00000000000000000000001', 'Typed', 'By the user.', '{}', '{}', '{}', NULL, 1, 1),
+                ('k00000000000000000000002', 'Chat', 'By the agent.', '{}', '{}', '{}', 's00000000000000000000001', 1, 1),
+                ('k00000000000000000000003', 'Imported', 'From a page.', '{}', '{}', '{}', 's00000000000000000000004', 1, 1),
+                ('k00000000000000000000004', 'Found', 'By discovery.', '{}', '{}', '{}', 's00000000000000000000003', 1, 1),
+                ('k00000000000000000000005', 'Found long ago', 'Its session is deleted.', '{}', '{}', '{}', NULL, 1, 1);
+            INSERT INTO strategies (id, name, knowledge_id, auto_discovered, created_at, updated_at) VALUES
+                ('t00000000000000000000001', 'Typed', 'k00000000000000000000001', 0, 1, 1),
+                ('t00000000000000000000002', 'Chat', 'k00000000000000000000002', 0, 1, 1),
+                ('t00000000000000000000003', 'Imported', 'k00000000000000000000003', 0, 1, 1),
+                ('t00000000000000000000004', 'Found', 'k00000000000000000000004', 1, 1, 1),
+                ('t00000000000000000000005', 'Found long ago', 'k00000000000000000000005', 1, 1, 1);
+            """);
+
+        temp.Database.Initialize();
+
+        Assert.Equal(MigrationRunner.LoadEmbedded().Count, temp.Database.SchemaVersion);
+        Assert.Equal(
+            "chat,task,discovery,import",
+            temp.Scalar<string>("SELECT group_concat(purpose) FROM (SELECT purpose FROM agent_sessions ORDER BY id);"));
+        Assert.Equal(
+            "user,agent_chat,task,task,task,task",
+            temp.Scalar<string>("SELECT group_concat(origin) FROM (SELECT origin FROM agent_memories ORDER BY id);"));
+        Assert.Equal(
+            "user,agent_chat,import,discovery,discovery",
+            temp.Scalar<string>("SELECT group_concat(origin) FROM (SELECT origin FROM strategy_knowledge ORDER BY id);"));
+        Assert.Equal(0, temp.Scalar<long>("SELECT count(*) FROM agent_memories WHERE pinned <> 0 OR replaced_at IS NOT NULL OR replaced_by IS NOT NULL;"));
+
+        // What was there before is searched by tag and by category, without being written again.
+        Assert.Equal("m00000000000000000000001", MemoryMatch(temp, "solana"));
+        Assert.Equal("m00000000000000000000005", MemoryMatch(temp, "watchlist"));
+        // The backfill changed no text, so no embedding was thrown away.
+        Assert.Equal(1, temp.Scalar<long>("SELECT count(*) FROM vectors;"));
+    }
+
+    [Fact]
     public void Only_migrations_newer_than_the_database_run()
     {
         using var temp = new TempDatabase(initialize: false);
@@ -90,4 +158,13 @@ public sealed class MigrationRunnerTests
 
         Assert.Contains("newer version", error.Message, StringComparison.Ordinal);
     }
+
+    private static string? MemoryMatch(TempDatabase temp, string term) =>
+        temp.Scalar<string>(
+            """
+            SELECT group_concat(m.id) FROM agent_memories_fts AS f
+            JOIN agent_memories AS m ON m.seq = f.rowid
+            WHERE agent_memories_fts MATCH $term;
+            """,
+            ("$term", term));
 }
