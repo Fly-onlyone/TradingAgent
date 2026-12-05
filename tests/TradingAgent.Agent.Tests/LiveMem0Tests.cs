@@ -246,34 +246,106 @@ public sealed class LiveMem0Tests(LiveKitEnvironment environment, ITestOutputHel
     }
 
     [Fact]
-    public async Task A_store_of_another_model_is_wiped_and_everything_is_fed_again()
+    public async Task A_store_of_another_model_is_rebuilt_with_its_facts_and_everything_else_is_fed_again()
     {
         LiveKitEnvironment.SkipUnlessLive();
         var fake = await environment.FakeServerAsync();
-        await using var kit = new LiveKitHarness(fake.Url, "fake-embed-64");
+        await using var kit = new LiveKitHarness(fake.Url, "fake-embed-64", fake.Url, "fake-ok");
         var seed = new KnowledgeSeeder(kit.Knowledge);
         seed.Memory(LeverageRule, MemoryOrigin.User);
         seed.Strategy("Range breakout", RangeBreakout, StrategyOrigin.User);
         seed.News("Exchange hack", HackNews);
         await kit.StartAsync();
         await kit.Feeder.RunOnceAsync(Ct);
-        var before = kit.StoredRows().Select(row => row.Id).ToHashSet();
+        await kit.Service.SyncTurnAsync(new TurnRecord("session-rebuild", SessionPurpose.Chat, "I trade ETH on Saturdays.", "Noted."), Ct);
+        var fact = Assert.Single(await kit.Service.ListFactsAsync(10, Ct));
+        Assert.True(fact.Trusted);
+        var before = kit.StoredRows().Where(row => row.Kind != "fact").Select(row => row.Id).ToHashSet();
         Assert.Equal(3, before.Count);
 
+        // Typed key by key on the Knowledge page: one restart once the settings are quiet.
+        kit.Knowledge.Settings.SetValue(SettingKeys.EmbeddingModel, "fake-embed-3");
         kit.Knowledge.Settings.SetValue(SettingKeys.EmbeddingModel, "fake-embed-32");
         await kit.WaitForAsync(() => kit.Launcher.ProcessIds.Count == 2 && kit.Service.Status == ProviderStatus.Ready, TimeSpan.FromSeconds(60), "ready again");
 
+        Assert.Equal(2, kit.Launcher.ProcessIds.Count);
         Assert.True(kit.Service.NeedsFeeding);
-        Assert.Empty(kit.StoredRows());
+        // The fact, which only the kit knows, is kept word for word with its mark; the copies of the app's items are not.
+        var kept = Assert.Single(kit.StoredRows());
+        Assert.Equal(("fact", true, "owner", fact.Text), (kept.Kind, kept.Trusted, kept.Scope, kept.Text));
+        Assert.Equal(fact.Text, Assert.Single(await kit.Service.ListFactsAsync(10, Ct)).Text);
         Assert.Empty(kit.Ledger.List(Mem0Service.ProviderName, KnowledgeKinds.Memory));
         await kit.Feeder.RunOnceAsync(Ct);
         var after = kit.StoredRows();
-        Assert.Equal(3, after.Count);
+        Assert.Equal(4, after.Count);
         Assert.DoesNotContain(after, row => before.Contains(row.Id));
         Assert.False(kit.Service.NeedsFeeding);
         using var state = JsonDocument.Parse(await File.ReadAllTextAsync(Path.Combine(kit.DataDirectory, "store", "state.json"), Ct));
         Assert.Equal(("fake-embed-32", 32), (state.RootElement.GetProperty("model").GetString(), state.RootElement.GetProperty("dimension").GetInt32()));
-        Assert.Contains(kit.ServiceLog.Lines, line => line.Message.Contains("built with another embedding model", StringComparison.Ordinal));
+        Assert.Contains(kit.ServiceLog.Lines, line => line.Message.Contains("made new with 1 facts kept", StringComparison.Ordinal));
+        Assert.DoesNotContain(kit.ServiceLog.Lines, line => line.Message.Contains("emptied", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task A_copy_the_ledger_lost_is_replaced_on_the_next_add_and_a_stray_is_swept_after_a_start()
+    {
+        LiveKitEnvironment.SkipUnlessLive();
+        var fake = await environment.FakeServerAsync();
+        await using var kit = new LiveKitHarness(fake.Url, "fake-embed-64");
+        var seed = new KnowledgeSeeder(kit.Knowledge);
+        var leverage = seed.Memory(LeverageRule, MemoryOrigin.User);
+        var task = seed.Memory(TaskNote, MemoryOrigin.User);
+        await kit.StartAsync();
+        await kit.Feeder.RunOnceAsync(Ct);
+        var first = Assert.Single(kit.StoredRows(), row => row.ItemId == leverage);
+
+        // The app stopped after the kit stored a copy and before the ledger noted it: the next add replaces it.
+        kit.Ledger.Forget(Mem0Service.ProviderName, KnowledgeKinds.Memory, leverage);
+        await kit.Feeder.RunOnceAsync(Ct);
+        var again = Assert.Single(kit.StoredRows(), row => row.ItemId == leverage);
+        Assert.NotEqual(first.Id, again.Id);
+        Assert.Equal([again.Id], kit.Ledger.Find(Mem0Service.ProviderName, KnowledgeKinds.Memory, leverage));
+
+        // A copy of a memory deleted while its ledger row was lost: no pass can find it by the ledger.
+        kit.Ledger.Forget(Mem0Service.ProviderName, KnowledgeKinds.Memory, task);
+        Assert.True(kit.Knowledge.Memories.Delete(task));
+        await kit.Feeder.RunOnceAsync(Ct);
+        Assert.Single(kit.StoredRows(), row => row.ItemId == task);
+
+        // The sweep after a start compares what the kit holds with the ledger.
+        await kit.RestartAsync();
+        await kit.StartAsync();
+        await kit.Feeder.RunOnceAsync(Ct);
+        Assert.Equal([again.Id], kit.StoredRows().Select(row => row.Id));
+    }
+
+    [Fact]
+    public async Task Recall_reads_the_apps_items_from_the_app_and_ignores_a_stale_copy()
+    {
+        LiveKitEnvironment.SkipUnlessLive();
+        var real = await environment.RealEmbeddingsAsync();
+        await using var kit = new LiveKitHarness(real.Url, LiveKitEnvironment.EmbeddingModel);
+        var seed = new KnowledgeSeeder(kit.Knowledge);
+        const string BtcOnly = "The user allows at most 5x leverage, and only on BTC perpetual swaps.";
+        var leverage = seed.Memory(LeverageRule, MemoryOrigin.User);
+        var btc = seed.Memory(BtcOnly, MemoryOrigin.User);
+        await kit.StartAsync();
+        await kit.Feeder.RunOnceAsync(Ct);
+        var before = await Recall(kit, "How much leverage do I allow myself?");
+        Assert.Contains(before, item => item.Id == leverage);
+        Assert.Contains(before, item => item.Id == btc);
+
+        // Edited and deleted in the app; no feeding pass ran, so the kit still holds the old copies.
+        const string Edited = "The user never uses more than 2x leverage, and none at all on weekends.";
+        Assert.True(kit.Knowledge.Memories.Update(leverage, "preference", Edited, MemoryEditor.User));
+        Assert.True(kit.Knowledge.Memories.Delete(btc));
+        var recalled = await Recall(kit, "How much leverage do I allow myself?");
+        output.WriteLine($"Recalled after the edit: {string.Join(", ", recalled.Select(item => $"{item.Kind} {item.Score:F3}"))}");
+
+        Assert.Equal(Edited, Assert.Single(recalled, item => item.Id == leverage).Text);
+        Assert.DoesNotContain(recalled, item => item.Id == btc);
+        Assert.DoesNotContain(recalled, item => item.Text.Contains("3x", StringComparison.Ordinal) || item.Text.Contains("5x", StringComparison.Ordinal));
+        Assert.Contains(kit.StoredRows(), row => row.ItemId == btc);
     }
 
     [Fact]

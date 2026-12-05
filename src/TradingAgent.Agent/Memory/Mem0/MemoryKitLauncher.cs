@@ -184,6 +184,12 @@ public static class MemoryKitCommandResolver
 /// <summary>Starts the memory kit and returns the connection to it.</summary>
 public interface IMemoryKitLauncher
 {
+    /// <summary>
+    /// The folder of the kit's store (its vectors and the state of which model built them); null where
+    /// there is none to remove.
+    /// </summary>
+    string? StoreDirectory { get; }
+
     /// <exception cref="MemoryKitUnavailableException">The kit is not on this computer.</exception>
     Task<IMcpTransport> LaunchAsync(MemoryKitLaunchOptions options, CancellationToken cancellationToken);
 }
@@ -233,6 +239,9 @@ public sealed partial class MemoryKitLauncher(
     /// </remarks>
     public static readonly TimeSpan GracefulExit = TimeSpan.FromSeconds(3);
 
+    /// <inheritdoc/>
+    public string? StoreDirectory => StoreOf(dataDirectory);
+
     public Task<IMcpTransport> LaunchAsync(MemoryKitLaunchOptions options, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(options);
@@ -279,6 +288,9 @@ public sealed partial class MemoryKitLauncher(
 
     /// <summary>The home folder the kit is given.</summary>
     public static string HomeOf(string dataDirectory) => Path.Combine(dataDirectory, "home");
+
+    /// <summary>The folder of the kit's store, as <c>server.mjs</c> names it.</summary>
+    public static string StoreOf(string dataDirectory) => Path.Combine(dataDirectory, "store");
 
     /// <summary>The folder the library inside the kit keeps its own file in.</summary>
     public static string Mem0DirectoryOf(string dataDirectory) => Path.Combine(dataDirectory, "mem0");

@@ -372,6 +372,8 @@ internal sealed class RecordingKitLauncher(IMemoryKitLauncher inner) : IMemoryKi
 {
     private readonly List<int> _ids = [];
 
+    public string? StoreDirectory => inner.StoreDirectory;
+
     public IReadOnlyList<int> ProcessIds
     {
         get
@@ -565,7 +567,7 @@ internal sealed class LiveKitHarness : IAsyncDisposable
 
     private (Mem0Service Service, ProviderFeeder Feeder, MemoryManager Manager, MergedSearch Search) Wire()
     {
-        var service = new Mem0Service(Launcher, Knowledge.Settings, Ledger, new AppInfo("0.0.0-live", IsDevelopmentBuild: true), TimeProvider.System, ServiceLog);
+        var service = new Mem0Service(Launcher, Knowledge.Settings, Ledger, Knowledge.Index, new AppInfo("0.0.0-live", IsDevelopmentBuild: true), TimeProvider.System, ServiceLog);
         var feeder = new ProviderFeeder(service, service, Ledger, Knowledge.Index, null, Knowledge.Settings, TimeProvider.System, NullLogger<ProviderFeeder>.Instance);
         var manager = new MemoryManager(Knowledge.Provider, NullLogger<MemoryManager>.Instance, service) { SearchBudget = TimeSpan.FromSeconds(20) };
         return (service, feeder, manager, new MergedSearch(Knowledge.Search, Knowledge.Index, manager));

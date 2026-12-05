@@ -19,8 +19,12 @@
 //   two Mem0 scopes, so the chat model that extracts facts is shown stored facts only, never news or
 //   imported text. search, list, delete, wipe and status cover both.
 // - add_turn calls run one at a time: Mem0 compares new facts with stored ones before it adds, and
-//   two extractions at once add the same fact twice. Other calls run alongside. A full wipe waits for
-//   every call under way and holds the others back while it replaces the store.
+//   two extractions at once add the same fact twice. At most MAX_WAITING_TURNS wait; one more answers
+//   busy. Other calls run alongside. A full wipe and a rebuild wait for every call under way and hold
+//   the others back while they replace the store.
+// - add_item replaces every copy stored before under the same kind and item id, so a retried or
+//   orphaned copy cannot pile up beside the new one.
+// - Neither model may be an Ollama cloud model: it is served on localhost, but sends the text on.
 // - A bad argument answers bad_input; an exception inside a call answers an error code and the
 //   process lives on. The process ends with code 0 when stdin closes.
 import fs from 'node:fs';
@@ -106,8 +110,21 @@ function refusedConnection() {
   return error;
 }
 
+// A pipe of this computer: \\.\pipe\name or \\?\pipe\name (either slash). Any other path that starts
+// with two slashes is a UNC path, which names a pipe or a share of another computer. Elsewhere than
+// Windows a socket path is a file on this computer. A ".." segment is refused everywhere: Windows
+// resolves \\.\pipe\..\UNC\host\share to a share of another computer.
+function isLocalPipe(pipePath) {
+  const value = String(pipePath);
+  if (value.replace(/\//g, '\\').split('\\').includes('..')) return false;
+  if (process.platform === 'win32') return /^[\\/]{2}[.?][\\/]pipe[\\/]/i.test(value);
+  return !/^[\\/]{2}/.test(value);
+}
+
 // Every TCP connection of Node, including http agents and the global fetch, goes through
-// net.Socket.prototype.connect. A pipe path (no host) stays on this computer.
+// net.Socket.prototype.connect. Only a local pipe may go without a host.
+// This guard is a net against a dependency that calls home (telemetry, a default address); it is not
+// a wall against hostile code inside this process, which could put the original functions back.
 const originalConnect = net.Socket.prototype.connect;
 net.Socket.prototype.connect = function connect(...args) {
   let options = args[0];
@@ -122,14 +139,17 @@ net.Socket.prototype.connect = function connect(...args) {
   } else {
     host = typeof args[1] === 'string' ? args[1] : undefined;
   }
-  if (pipe == null && !isLoopback(host ?? 'localhost')) throw refusedConnection();
+  if (pipe != null ? !isLocalPipe(pipe) : !isLoopback(host ?? 'localhost')) throw refusedConnection();
   return originalConnect.apply(this, args);
 };
 
 const originalTlsConnect = tls.connect;
 tls.connect = function connect(...args) {
   const options = args[0] !== null && typeof args[0] === 'object' ? args[0] : { host: typeof args[1] === 'string' ? args[1] : undefined };
-  if (options.path == null && options.socket == null && !isLoopback(options.host ?? 'localhost')) throw refusedConnection();
+  // A socket given in is one that passed the guard above when it connected.
+  if (options.socket == null && (options.path != null ? !isLocalPipe(options.path) : !isLoopback(options.host ?? 'localhost'))) {
+    throw refusedConnection();
+  }
   return originalTlsConnect.apply(this, args);
 };
 
@@ -182,6 +202,16 @@ function loopbackUrl(name) {
   return value.replace(/\/+$/, '');
 }
 
+/**
+ * True for an Ollama cloud model ("gpt-oss:120b-cloud", "glm-4.6-cloud"): Ollama serves it on
+ * localhost, but runs it at another company, so the text would leave the computer after all.
+ */
+function isCloudModel(name) {
+  const value = String(name).trim().toLowerCase();
+  const colon = value.lastIndexOf(':');
+  return value.endsWith('-cloud') || (colon >= 0 && value.slice(colon + 1).includes('cloud'));
+}
+
 function readConfig() {
   const env = process.env;
   const dataDir = env.MEMORY_KIT_DATA_DIR;
@@ -203,6 +233,8 @@ function readConfig() {
   const chatUrl = hasChatUrl ? loopbackUrl('MEMORY_KIT_CHAT_URL') : null;
   const chatModel = hasChatModel ? env.MEMORY_KIT_CHAT_MODEL : null;
   if (chatModel !== null && (chatModel.trim() === '' || chatModel.length > 300)) refuse('MEMORY_KIT_CHAT_MODEL is too long.');
+  if (isCloudModel(embedModel)) refuse('MEMORY_KIT_EMBED_MODEL names a cloud model, which sends the text off this computer.');
+  if (chatModel !== null && isCloudModel(chatModel)) refuse('MEMORY_KIT_CHAT_MODEL names a cloud model, which sends the text off this computer.');
   let chatTimeoutMs = 120000;
   if (env.MEMORY_KIT_CHAT_TIMEOUT_MS) {
     if (!/^\d{1,8}$/.test(env.MEMORY_KIT_CHAT_TIMEOUT_MS) || Number(env.MEMORY_KIT_CHAT_TIMEOUT_MS) < 1000) {
@@ -218,7 +250,40 @@ const storeDir = path.join(config.dataDir, 'store');
 const vectorsPath = path.join(storeDir, 'vectors.db'); // must end in .db: Mem0 derives the entity store's file from it
 const entitiesPath = path.join(storeDir, 'vectors_entities.db');
 const statePath = path.join(storeDir, 'state.json');
+/** Where rebuild makes the new store before it takes the place of the old one. */
+const rebuildDir = path.join(config.dataDir, 'store.rebuild');
+/** Where the old store waits while a rebuilt one takes its place. */
+const oldStoreDir = path.join(config.dataDir, 'store.old');
+/** Written into the rebuilt store last, so it comes into place with it; it says the new store stands. */
+const swapMarker = path.join(storeDir, 'rebuilt');
 const homeDir = path.join(config.dataDir, 'home');
+
+// A rebuild swaps whole folders: store -> store.old, then store.rebuild -> store (the marker inside it
+// comes along in the same rename), then store.old and the marker are removed. A kit ended in between
+// leaves the folders in one of these states, settled here before the store is opened, always the same
+// way:
+// - store.old and the marker: the new store was in place. The old one is removed.
+// - store.old without the marker: the new store never got in place. Whatever is at store (nothing, or
+//   an empty folder) goes, and the old store comes back. No fact is lost; the app rebuilds again.
+// - the marker alone: the old store is gone already. The marker goes.
+// store.rebuild is always a store half made or never placed, and is removed.
+try {
+  if (fs.existsSync(oldStoreDir)) {
+    if (fs.existsSync(swapMarker)) {
+      fs.rmSync(oldStoreDir, { recursive: true, force: true });
+    } else {
+      fs.rmSync(storeDir, { recursive: true, force: true });
+      fs.renameSync(oldStoreDir, storeDir);
+    }
+  }
+  fs.rmSync(swapMarker, { force: true });
+  fs.rmSync(rebuildDir, { recursive: true, force: true });
+} catch (error) {
+  // Opening now would make an empty store beside the facts; the next start tries again.
+  log('error', `A rebuild left the store half replaced, and it could not be put right (${className(error)}).`);
+  process.exit(1);
+}
+
 try {
   fs.mkdirSync(storeDir, { recursive: true });
   fs.mkdirSync(path.join(config.dataDir, 'mem0'), { recursive: true });
@@ -240,6 +305,11 @@ const EMBED_RETRIES = 1;
 const MAX_TEXT = 8000;
 /** Mem0's own bar for the likeness of a search result, used when the caller names none. */
 const DEFAULT_MIN_SIMILARITY = 0.1;
+/**
+ * The most add_turn calls that wait behind the one that runs. Each may hold a slow local chat model
+ * for minutes; beyond this the app has long stopped waiting for them, so a new one answers busy.
+ */
+const MAX_WAITING_TURNS = 20;
 // Two Mem0 scopes. Facts from add_turn live under "owner"; mirrored items (add_item) under "library".
 // While Mem0 extracts facts from a turn it shows the chat model the stored memories closest to the
 // turn, from the turn's scope only. News and imported strategies are other people's text, and a
@@ -316,10 +386,55 @@ function readState() {
   return state && typeof state.model === 'string' && Number.isInteger(state.dimension) ? { model: state.model, dimension: state.dimension } : null;
 }
 
-function writeState(state) {
-  const temporary = `${statePath}.tmp`;
+function writeState(state, file = statePath) {
+  const temporary = `${file}.tmp`;
   fs.writeFileSync(temporary, JSON.stringify({ ...state, written_at: new Date().toISOString() }));
-  fs.renameSync(temporary, statePath);
+  fs.renameSync(temporary, file);
+}
+
+/**
+ * Removes the old store a swap put aside once the new one stands, then the marker. Throws a store
+ * error when the old store cannot be removed; the marker stays then, so the next start finishes it.
+ */
+function finishSwap() {
+  if (!fs.existsSync(swapMarker)) return;
+  try {
+    fs.rmSync(oldStoreDir, { recursive: true, force: true });
+    fs.rmSync(swapMarker, { force: true });
+  } catch (error) {
+    throw new KitError('store', `The store a rebuild replaced could not be removed (${className(error)}).`);
+  }
+}
+
+/**
+ * Puts the store built in rebuildDir, complete with its state and the marker, in the place of the old
+ * one, in two renames of whole folders. The store must be closed. When the second rename fails, the
+ * old store is renamed back and a store error is thrown: the store is as it was. When even that fails,
+ * the kit ends, so that it never opens an empty store; the next start puts the old one back.
+ */
+function swapIn() {
+  try {
+    fs.renameSync(storeDir, oldStoreDir);
+  } catch (error) {
+    throw new KitError('store', `The old store could not be put aside (${className(error)}).`);
+  }
+  try {
+    fs.renameSync(rebuildDir, storeDir);
+  } catch (error) {
+    try {
+      fs.renameSync(oldStoreDir, storeDir);
+    } catch (back) {
+      log('error', `The old store could not be put back after a failed rebuild; the kit stops (${className(back)}).`);
+      process.exit(1);
+    }
+    throw new KitError('store', `The rebuilt store could not take the place of the old one (${className(error)}).`);
+  }
+  try {
+    finishSwap();
+  } catch {
+    // The new store stands. The old one is removed at the next start, or before the next rebuild.
+    log('warn', 'The store a rebuild replaced is removed at the next start.');
+  }
 }
 
 function removeFile(file) {
@@ -348,13 +463,13 @@ async function probeDimension() {
   return vector.length;
 }
 
-function createMemory(dim) {
+function createMemory(dim, dbPath = vectorsPath) {
   const created = new mem0.Memory({
     version: 'v1.1',
     // Only the openai driver, with the configured address and a dummy key: the default address is
     // api.openai.com and the default key is the user's OPENAI_API_KEY.
     embedder: { provider: 'openai', config: { baseURL: config.embedUrl, apiKey: 'local', model: config.embedModel } },
-    vectorStore: { provider: 'memory', config: { collectionName: 'memories', dimension: dim, dbPath: vectorsPath } },
+    vectorStore: { provider: 'memory', config: { collectionName: 'memories', dimension: dim, dbPath } },
     // Without a chat model add_turn is refused before Mem0 is asked; the address stays loopback.
     llm: {
       provider: 'openai',
@@ -370,9 +485,10 @@ function createMemory(dim) {
   return created;
 }
 
-function closeMemory() {
-  if (!memory) return;
-  for (const handle of [memory.vectorStore?.db, memory._entityStore?.db]) {
+/** Closes the database handles of one Mem0 instance. Mem0 has no close(); Windows keeps open files. */
+function closeHandles(target) {
+  if (!target) return;
+  for (const handle of [target.vectorStore?.db, target._entityStore?.db]) {
     try {
       if (handle?.open) handle.close();
     } catch {
@@ -380,11 +496,24 @@ function closeMemory() {
     }
   }
   try {
-    memory.db?.close?.();
+    target.db?.close?.();
   } catch {
     // The history store is a dummy; nothing to close.
   }
+}
+
+function closeMemory() {
+  if (!memory) return;
+  closeHandles(memory);
   memory = null;
+}
+
+function removeFolderQuietly(folder) {
+  try {
+    fs.rmSync(folder, { recursive: true, force: true });
+  } catch {
+    // A leftover is removed before the next rebuild.
+  }
 }
 
 function rowCount() {
@@ -459,7 +588,7 @@ async function ensureReady() {
 }
 
 function ensureMatches() {
-  if (!matches) throw new KitError('not_ready', 'The store was built with another embedding model; wipe it before anything else.');
+  if (!matches) throw new KitError('not_ready', 'The store was built with another embedding model; rebuild or wipe it before anything else.');
 }
 
 /** Called before anything is added: an empty store takes the configured model as its own. */
@@ -508,6 +637,8 @@ class Gate {
 
 const gate = new Gate();
 let turnQueue = Promise.resolve();
+/** add_turn calls queued behind the one that runs, not yet started. */
+let turnsWaiting = 0;
 
 // --- Argument checks ----------------------------------------------------------------------------
 
@@ -628,12 +759,23 @@ const tools = {
     await ensureReady();
     ensureMatches();
     claimStore();
+    // Every copy stored before under this kind and item id goes first. The app removes the old copy by
+    // the ids it noted, but a copy it never noted (stored while the app stopped before it wrote them
+    // down, or by a call it gave up on) would otherwise stay beside the new one for good.
+    let replaced = 0;
+    if (itemId !== null) {
+      const old = await memory.getAll({ filters: { user_id: LIBRARY, kind: kindName, item_id: itemId }, topK: 1_000_000 });
+      for (const item of old.results) {
+        await memory.delete(item.id);
+        replaced += 1;
+      }
+    }
     const result = await memory.add(body, {
       userId: LIBRARY,
       metadata: { kind: kindName, item_id: itemId, origin, trusted },
       infer: false,
     });
-    return { ids: result.results.map((entry) => entry.id) };
+    return { ids: result.results.map((entry) => entry.id), replaced };
   },
 
   add_turn(args) {
@@ -641,10 +783,18 @@ const tools = {
     const user = text(args, 'user');
     const assistant = text(args, 'assistant', { optional: true, allowBlank: true }) ?? '';
     if (!config.chatModel) throw new KitError('no_chat_model', 'No chat model is configured, so facts cannot be extracted.');
+    // A queue without end would hold turns the app stopped waiting for long ago; their facts would be
+    // stored unchecked. So a turn beyond the limit is skipped, and the app knows it was.
+    if (turnsWaiting >= MAX_WAITING_TURNS) throw new KitError('busy', 'Too many chat turns wait for extraction; this one was skipped.');
+    turnsWaiting += 1;
     const messages = [{ role: 'user', content: user }];
     if (assistant.trim() !== '') messages.push({ role: 'assistant', content: assistant });
     // One at a time, in the order the calls came; a failed turn does not stop the ones after it.
-    const run = () => gate.run(false, async () => {
+    const run = () => {
+      turnsWaiting -= 1;
+      return runTurn();
+    };
+    const runTurn = () => gate.run(false, async () => {
       await ensureReady();
       ensureMatches();
       claimStore();
@@ -738,6 +888,21 @@ const tools = {
     };
   },
 
+  async ids(args) {
+    const kindName = kind(args, 'kind', ALL_KINDS);
+    await ensureReady();
+    // Every item of the kind, without text: the app compares the ids with what it noted, and sweeps
+    // the facts its check never trusted. Reads the rows only, no embedding, so it works on a store
+    // that does not match the model too.
+    const items = await allOfKind(kindName);
+    return {
+      items: items.map((item) => {
+        const metadata = metadataOf(item);
+        return { id: item.id, item_id: metadata.item_id, trusted: metadata.trusted, created_at: item.createdAt ?? null };
+      }),
+    };
+  },
+
   async update(args) {
     const id = text(args, 'id', { max: 128 });
     const body = text(args, 'text');
@@ -774,6 +939,8 @@ const tools = {
     // Everything: the files are removed and the store is made new for the configured model.
     // Mem0 has no close(); its database handles are closed here so Windows lets the files go.
     const deleted = rowCount();
+    // An old store a rebuild could not remove holds facts too.
+    finishSwap();
     ready = false;
     closeMemory();
     for (const file of [vectorsPath, entitiesPath, statePath]) {
@@ -788,6 +955,61 @@ const tools = {
     await ensureReady();
     claimStore();
     return { deleted };
+  },
+
+  /**
+   * Makes the store new for the configured embedding model and keeps the facts: they are read from the
+   * store as it is on disk (no embedding), and added back word for word with their metadata. Mirrored
+   * items are not carried over; the app copies them again. The new store is built beside the old one,
+   * with its state and the marker, and takes its place only once it is complete (swapIn), so a failure
+   * or a kit ended at any moment leaves either the old store or the new one, never an empty one.
+   */
+  async rebuild() {
+    await ensureReady();
+    // The old store of a rebuild before, which could not be removed then: it must go before
+    // store.old is used again.
+    finishSwap();
+    let facts;
+    try {
+      facts = (await allOfKind('fact'))
+        .filter((item) => typeof item.memory === 'string' && item.memory.trim() !== '')
+        .sort((a, b) => String(a.createdAt ?? '').localeCompare(String(b.createdAt ?? '')));
+    } catch (error) {
+      throw new KitError('store', `The facts could not be read from the store (${className(error)}).`);
+    }
+    removeFolderQuietly(rebuildDir);
+    let fresh = null;
+    try {
+      fs.mkdirSync(rebuildDir, { recursive: true });
+      fresh = createMemory(dimension, path.join(rebuildDir, 'vectors.db'));
+      await fresh._ensureInitialized();
+      for (const fact of facts) {
+        await fresh.add(fact.memory, { userId: FACTS, metadata: { ...fact.metadata, kind: 'fact' }, infer: false });
+      }
+      closeHandles(fresh);
+      fresh = null;
+      writeState({ model: config.embedModel, dimension }, path.join(rebuildDir, 'state.json'));
+      // Last: a store with the marker is complete.
+      fs.writeFileSync(path.join(rebuildDir, path.basename(swapMarker)), '');
+    } catch (error) {
+      closeHandles(fresh);
+      removeFolderQuietly(rebuildDir);
+      throw error;
+    }
+    ready = false;
+    closeMemory();
+    try {
+      swapIn();
+    } catch (error) {
+      removeFolderQuietly(rebuildDir);
+      // The old store, as it was, is opened again.
+      await ensureReady().catch(() => {});
+      throw error;
+    }
+    await ensureReady();
+    claimStore();
+    log('info', `The store was rebuilt for the embedding model with ${facts.length} facts.`);
+    return { kept: facts.length };
   },
 };
 
@@ -861,6 +1083,12 @@ const toolList = [
     annotations: { readOnlyHint: true },
   },
   {
+    name: 'ids',
+    description: 'Every memory of one kind without its text: id, item id, trust and when it was stored.',
+    inputSchema: { type: 'object', properties: { kind: { type: 'string', enum: ALL_KINDS } }, required: ['kind'] },
+    annotations: { readOnlyHint: true },
+  },
+  {
     name: 'update',
     description: 'Replaces the text of one memory.',
     inputSchema: { type: 'object', properties: { id: { type: 'string' }, text: { type: 'string', maxLength: MAX_TEXT } }, required: ['id', 'text'] },
@@ -878,6 +1106,12 @@ const toolList = [
     inputSchema: { type: 'object', properties: { kind: { type: 'string', enum: ALL_KINDS } } },
     annotations: { readOnlyHint: false },
   },
+  {
+    name: 'rebuild',
+    description: 'Makes the store new for the configured embedding model and adds the facts back word for word; mirrored items are not kept.',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    annotations: { readOnlyHint: false },
+  },
 ];
 
 async function runTool(name, args) {
@@ -888,6 +1122,8 @@ async function runTool(name, args) {
       // Checked before the gate so that a bad argument does not wait for every call under way.
       kind(args, 'kind', ALL_KINDS, { optional: true });
       return gate.run(args.kind == null, () => tools.wipe(args));
+    case 'rebuild':
+      return gate.run(true, () => tools.rebuild(args));
     default:
       return gate.run(false, () => tools[name](args));
   }
@@ -1024,6 +1260,21 @@ process.stdin.on('error', stop);
 
 // Mem0 is loaded while the handshake is already answered; tool calls wait for it.
 const mem0Loaded = import('mem0ai/oss').then((module) => {
+  // Mem0's SQLite store (MemoryVectorStore, for the vectors and for the entities) opens its database
+  // in the constructor and then calls init(). secure_delete is turned on there, for every handle: the
+  // pages of a deleted memory are overwritten with zeros, so its text does not stay in free pages of
+  // the file and go into later backups. The pragma is read back; a store that would keep the text is
+  // not opened.
+  const storeClass = module.MemoryVectorStore;
+  const init = storeClass?.prototype?.init;
+  if (typeof init !== 'function') throw new Error('Mem0 has no MemoryVectorStore.init.');
+  storeClass.prototype.init = function initWithSecureDelete(...args) {
+    this.db.pragma('secure_delete = ON');
+    if (this.db.pragma('secure_delete', { simple: true }) !== 1) {
+      throw new KitError('store', 'The database cannot overwrite deleted memories.');
+    }
+    return init.apply(this, args);
+  };
   mem0 = module;
   mem0Version = readJson(path.join(path.dirname(fileURLToPath(import.meta.url)), 'node_modules', 'mem0ai', 'package.json'))?.version ?? null;
 });

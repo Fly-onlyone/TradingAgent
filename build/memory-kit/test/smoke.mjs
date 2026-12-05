@@ -43,7 +43,7 @@ try {
   const init = await kit.handshake();
   check(init.result?.serverInfo?.name === 'memory-kit', 'initialize was not answered by the memory kit.');
   const tools = (await kit.request('tools/list', {})).result?.tools ?? [];
-  check(tools.length === 9, `tools/list returned ${tools.length} tools.`);
+  check(tools.length === 11, `tools/list returned ${tools.length} tools.`);
   const status = await kit.ok('status', {});
   check(status.ready === true && status.embedder.dimension === 64 && status.mem0 === '3.3.1', `status is wrong: ${JSON.stringify(status)}`);
   const startMs = Date.now() - t0;

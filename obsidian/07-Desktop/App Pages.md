@@ -143,7 +143,8 @@ The filter value "from the memory service" replaces the view with the facts the 
 keeps ([[Memory Service Sidecar]]). They are read live from the service, off the UI thread
 (`MemoryViewModel.Settled` again), newest first, and the search box filters them by words. Each row shows
 when the fact was written and a chip: "trusted" (the app checked it against the user's own words and
-`MemoryGuard`, so it can be recalled into a chat automatically) or "search only". When the service is not
+`MemoryGuard`, so it can be recalled into a chat automatically) or "search only". A "search only" fact is
+one the check has not trusted yet; the service deletes it once it is 10 minutes old. When the service is not
 ready, the page shows the service's own status sentence in place of the list, and reads the list again when
 the service becomes ready. "Fact text", "Save fact" and "Delete fact" take the place of the memory form:
 saving shows the guard's refusal (or the service's sentence) in a warning and keeps the text in the form;
@@ -168,7 +169,8 @@ of the local memory service ([[Memory Service Sidecar]]):
   probe (`EmbeddingModelProbe`, run as for a custom server), "Find chat models", the list "Chat models
   found" and a line. No model is chosen for the user. An address that is not on this computer is refused
   by the service, in its own sentence, in the status; the page has no second check. Both fields are saved
-  a moment after the last key, because every saved change starts the service anew. A hint says that
+  a moment after the last key. The embedding fields above are saved at every key; the service itself
+  starts anew only once its settings were quiet for 2 seconds, so typing is one restart. A hint says that
   without a chat model no facts are kept from chats, and that a small local model may be too small for
   the extraction prompt (about 8,000 tokens).
 - "Also copy memories, strategies, lessons, patterns and news into the service" (`memory.provider_mirror`),

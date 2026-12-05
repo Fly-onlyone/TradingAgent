@@ -317,7 +317,8 @@ public sealed class BuiltInMemoryProvider(MemoryRepository memories, KnowledgeSe
     /// <summary>The rule an outside provider is fed by too (<see cref="KnowledgeTrust"/>), so the two cannot differ.</summary>
     private static bool IsTrusted(KnowledgeHit hit) => KnowledgeTrust.IsTrusted(hit.Kind, hit.Origin);
 
-    private static RecalledItem ToItem(KnowledgeHit hit)
+    /// <summary>An item of the app as recall shows it. An outside provider's hit for one of the app's items is shown so too.</summary>
+    internal static RecalledItem ToItem(KnowledgeHit hit)
     {
         var memory = hit.Kind == KnowledgeKinds.Memory;
         return new RecalledItem(hit.Kind, hit.Id, memory ? hit.Body : $"{hit.Title}: {hit.Body}")

@@ -4,6 +4,7 @@ using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Logging.Abstractions;
 using TradingAgent.Core;
 using TradingAgent.Core.Memory;
+using TradingAgent.Core.Settings;
 using TradingAgent.Data.Admin;
 using TradingAgent.Data.Knowledge;
 using Xunit;
@@ -260,6 +261,171 @@ public sealed class AdminBackupTests : IDisposable
         Assert.False(File.Exists(Path.Combine(Path.GetPathRoot(_root)!, "escape.txt")));
         Assert.False(Directory.Exists(Path.Combine(_paths.DataDirectory, "restore-staging")));
         Assert.False(File.Exists(_paths.RestoreMarkerFile));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void A_restore_that_fails_after_the_first_move_puts_the_old_database_and_kit_back(bool databaseFails)
+    {
+        WriteKit("store/vectors.db", 1);
+        SqliteConnection.ClearAllPools();
+        // What SQLite had not yet written into the file goes aside with it, and comes back with it.
+        File.WriteAllBytes(_paths.DatabaseFile + "-wal", Bytes(7));
+        var database = File.ReadAllBytes(_paths.DatabaseFile);
+        var newKit = Path.Combine(_root, "new-kit");
+        var missing = Path.Combine(_root, "missing");
+        if (databaseFails)
+        {
+            Directory.CreateDirectory(Path.Combine(newKit, "store"));
+            File.WriteAllBytes(Path.Combine(newKit, "store", "vectors.db"), Bytes(2));
+        }
+
+        // Either the kit's folder went in and the database then cannot follow, or the kit cannot go in.
+        Assert.ThrowsAny<IOException>(() => AdminStore.PutInPlace(
+            _paths,
+            () => File.Move(databaseFails ? missing : Path.Combine(_root, "copy.db"), _paths.DatabaseFile),
+            databaseFails ? newKit : missing));
+
+        Assert.Equal(database, File.ReadAllBytes(_paths.DatabaseFile));
+        Assert.Equal(Bytes(7), File.ReadAllBytes(_paths.DatabaseFile + "-wal"));
+        Assert.Equal(["store/vectors.db"], KitFiles(Kit));
+        Assert.Equal(Bytes(1), File.ReadAllBytes(Path.Combine(Kit, "store", "vectors.db")));
+        Assert.False(File.Exists(_paths.DatabaseFile + ".before-restore"));
+        Assert.False(File.Exists(_paths.DatabaseFile + ".before-restore-wal"));
+        Assert.False(Directory.Exists(Kit + ".before-restore"));
+    }
+
+    [Fact]
+    public void A_placed_kit_folder_that_cannot_be_deleted_is_moved_aside_and_the_old_kit_comes_back()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), "A read-only file cannot be deleted on Windows only.");
+        WriteKit("store/vectors.db", 1);
+        SqliteConnection.ClearAllPools();
+        var database = File.ReadAllBytes(_paths.DatabaseFile);
+        var newKit = Path.Combine(_root, "new-kit");
+        Directory.CreateDirectory(Path.Combine(newKit, "store"));
+        var stubborn = Path.Combine(newKit, "store", "vectors.db");
+        File.WriteAllBytes(stubborn, Bytes(2));
+        // Deleting the folder fails on this file; renaming the folder does not.
+        File.SetAttributes(stubborn, FileAttributes.ReadOnly);
+        try
+        {
+            var thrown = Assert.ThrowsAny<IOException>(() => AdminStore.PutInPlace(_paths, () => throw new IOException("The disk is full."), newKit));
+
+            Assert.NotEqual(AdminStore.RestoreNotUndone, thrown.Message);
+            Assert.Equal(database, File.ReadAllBytes(_paths.DatabaseFile));
+            Assert.Equal(["store/vectors.db"], KitFiles(Kit));
+            Assert.Equal(Bytes(1), File.ReadAllBytes(Path.Combine(Kit, "store", "vectors.db")));
+            Assert.False(Directory.Exists(Kit + ".before-restore"));
+        }
+        finally
+        {
+            ClearReadOnly();
+        }
+    }
+
+    [Fact]
+    public void A_way_back_that_cannot_be_completed_says_so_and_keeps_the_old_kit()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), "A folder holding an open file cannot be moved on Windows only.");
+        WriteKit("store/vectors.db", 1);
+        SqliteConnection.ClearAllPools();
+        var database = File.ReadAllBytes(_paths.DatabaseFile);
+        var newKit = Path.Combine(_root, "new-kit");
+        Directory.CreateDirectory(Path.Combine(newKit, "store"));
+        File.WriteAllBytes(Path.Combine(newKit, "store", "vectors.db"), Bytes(2));
+        FileStream? held = null;
+        try
+        {
+            var thrown = Assert.ThrowsAny<IOException>(() => AdminStore.PutInPlace(
+                _paths,
+                () =>
+                {
+                    // The kit's folder went in, and a program holds one of its files: it can be neither deleted nor moved.
+                    held = new FileStream(Path.Combine(Kit, "store", "vectors.db"), FileMode.Open, FileAccess.Read, FileShare.None);
+                    throw new IOException("The disk is full.");
+                },
+                newKit));
+
+            Assert.Equal(AdminStore.RestoreNotUndone, thrown.Message);
+            Assert.Equal(database, File.ReadAllBytes(_paths.DatabaseFile));
+            // Nothing is lost: the old kit's folder waits beside it.
+            Assert.Equal(Bytes(1), File.ReadAllBytes(Path.Combine(Kit + ".before-restore", "store", "vectors.db")));
+        }
+        finally
+        {
+            held?.Dispose();
+        }
+    }
+
+    [Fact]
+    public async Task What_a_backup_or_a_restore_left_is_removed_at_the_start_and_before_a_backup()
+    {
+        var leftovers = PlantLeftovers();
+
+        Assert.False(AdminStore.ApplyPendingRestore(_paths));
+        Assert.All(leftovers, path => Assert.False(Path.Exists(path), path));
+
+        leftovers = PlantLeftovers();
+        var backup = await _admin.BackUpAsync(Ct);
+
+        Assert.All(leftovers, path => Assert.False(Path.Exists(path), path));
+        Assert.True(File.Exists(Path.Combine(_paths.BackupDirectory, backup.Name)));
+    }
+
+    [Fact]
+    public void Deleting_the_memories_asks_the_memory_service_to_forget_its_facts_before_the_rows_are_gone()
+    {
+        var memories = new MemoryRepository(_database, _time);
+        memories.Add("general", "Deleted below.", MemoryOrigin.User);
+        var settings = new SqliteSettingsStore(_database, _time, NullLogger<SqliteSettingsStore>.Instance);
+        var admin = new AdminStore(_database, _paths, _time, settings, _pause);
+        long? rowsWhenAsked = null;
+        settings.Changed += (_, args) =>
+        {
+            if (args.Key == SettingKeys.MemoryProviderForgetFacts.Name)
+            {
+                rowsWhenAsked = _database.Number("SELECT count(*) FROM agent_memories;");
+            }
+        };
+
+        Assert.Equal(1, admin.Delete("memories"));
+
+        // Asked while the memory was still there: a stop between the two steps never keeps facts of deleted memories.
+        Assert.Equal(1, rowsWhenAsked);
+        Assert.True(settings.GetValue(SettingKeys.MemoryProviderForgetFacts));
+        Assert.Equal(0, _database.Number("SELECT count(*) FROM agent_memories;"));
+    }
+
+    /// <summary>The staging folders and the unfinished zip a backup or a restore leaves when the app stops in its middle.</summary>
+    private string[] PlantLeftovers()
+    {
+        Directory.CreateDirectory(_paths.BackupDirectory);
+        string[] leftovers =
+        [
+            Path.Combine(_paths.DataDirectory, AdminStore.RestoreStagingFolder),
+            Path.Combine(_paths.BackupDirectory, ".0123456789abcdef0123456789abcdef.staging"),
+            Path.Combine(_paths.BackupDirectory, "trading-agent-20261101-120000.zip.partial"),
+            Path.Combine(_paths.DataDirectory, AdminStore.RestoreFailedFolder),
+        ];
+        Directory.CreateDirectory(leftovers[0]);
+        Directory.CreateDirectory(Path.Combine(leftovers[3], "store"));
+        File.WriteAllBytes(Path.Combine(leftovers[3], "store", "vectors.db"), Bytes(6));
+        File.WriteAllBytes(Path.Combine(leftovers[0], AdminStore.DatabaseEntry), Bytes(3));
+        Directory.CreateDirectory(Path.Combine(leftovers[1], "memory-kit", "store"));
+        File.WriteAllBytes(Path.Combine(leftovers[1], "memory-kit", "store", "vectors.db"), Bytes(4));
+        File.WriteAllBytes(leftovers[2], Bytes(5));
+        return leftovers;
+    }
+
+    /// <summary>Lets the test folder be removed: a read-only file would stop it.</summary>
+    private void ClearReadOnly()
+    {
+        foreach (var file in Directory.EnumerateFiles(_root, "*", SearchOption.AllDirectories))
+        {
+            File.SetAttributes(file, FileAttributes.Normal);
+        }
     }
 
     /// <summary>Distinct content for each number, a few kilobytes long.</summary>

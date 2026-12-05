@@ -191,7 +191,7 @@ public sealed class RecallInARunTests : IDisposable
     {
         var outside = new FakeMemoryProvider("outside") { Sync = (_, _) => throw new InvalidOperationException("The memory service is down.") };
         var log = new RecordingLogger<MemoryManager>();
-        var manager = new MemoryManager(_harness.Provider, log);
+        var manager = new MemoryManager(_harness.Provider, log) { RecallBudget = KnowledgeHarness.PatientRecall };
         manager.AddOutside(outside);
         var runner = Runner(manager);
         var session = _harness.Sessions.Create();
@@ -213,7 +213,7 @@ public sealed class RecallInARunTests : IDisposable
     public async Task A_failed_reply_is_not_passed_to_the_providers()
     {
         var outside = new FakeMemoryProvider("outside");
-        var manager = new MemoryManager(_harness.Provider, new RecordingLogger<MemoryManager>());
+        var manager = new MemoryManager(_harness.Provider, new RecordingLogger<MemoryManager>()) { RecallBudget = KnowledgeHarness.PatientRecall };
         manager.AddOutside(outside);
         _harness.Run = (_, _, _) => Task.FromResult(RunOutcome.Failed("The model declined to answer this request."));
         var session = _harness.Sessions.Create();

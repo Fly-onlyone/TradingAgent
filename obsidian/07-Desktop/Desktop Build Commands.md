@@ -33,7 +33,9 @@ tags: [desktop, operations]
 
 - A Debug run has the memory service only after `setup-dev.ps1`: it needs PowerShell 7, downloads the
   pinned Node into `build/memory-kit/.node` and the prebuilt `better-sqlite3` module, and refuses both
-  unless their SHA-256 matches the pins. Without it the Knowledge page says the kit was not found.
+  unless their SHA-256 matches the pins. It keeps the checked Node zip in `.node` to check that folder at
+  the next run, downloads again when it cannot, and runs `npm audit signatures`, so it needs the network
+  each time. Without it the Knowledge page says the kit was not found.
   The live tests need it too ([[Memory Service Sidecar]]).
 - Open `TradingAgent.slnx` in Rider as a **solution**. Opened as a folder, Rider does not analyze C#.
 - Publishing needs the Visual Studio C++ build tools (the Native AOT linker).

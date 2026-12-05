@@ -32,6 +32,12 @@ namespace TradingAgent.Agent.Tests;
 /// <summary>Everything slice 2 stands on, over one temporary database, with a runtime a test scripts.</summary>
 internal sealed class KnowledgeHarness : IDisposable
 {
+    /// <summary>
+    /// The recall budget of a test that is not about the budget. The app's own 1.5 seconds is real time:
+    /// on a busy computer a first search can take longer, and the test would then see no recalled block.
+    /// </summary>
+    public static readonly TimeSpan PatientRecall = TimeSpan.FromSeconds(30);
+
     private readonly TempDatabase _temp = new();
 
     public KnowledgeHarness()
@@ -49,7 +55,7 @@ internal sealed class KnowledgeHarness : IDisposable
         Search = new KnowledgeSearch(Index, Embedders, Clock, NullLogger<KnowledgeSearch>.Instance);
         Notifications = new NotificationService(Database, Settings, new SilentToasts(), Clock, NullLogger<NotificationService>.Instance);
         Provider = new BuiltInMemoryProvider(Memories, Search, Index);
-        Manager = new MemoryManager(Provider, MemoryLog);
+        Manager = new MemoryManager(Provider, MemoryLog) { RecallBudget = PatientRecall };
         Lookup = new MergedSearch(Search, Index, Manager);
         Runner = new AgentRunner(Sessions, Messages, Events, new Resolver(this), NullLogger<AgentRunner>.Instance, Manager);
     }
@@ -180,6 +186,15 @@ internal sealed class TestClock(DateTimeOffset now) : TimeProvider
         var timer = new ManualTimer(this, callback, state);
         timer.Change(dueTime, period);
         return timer;
+    }
+
+    /// <summary>True when a manual timer waits to fire at exactly <paramref name="at"/>: a wait was started.</summary>
+    public bool HasTimerDueAt(DateTimeOffset at)
+    {
+        lock (_timers)
+        {
+            return _timers.Any(timer => timer.DueAt == at);
+        }
     }
 
     /// <summary>Moves the clock and fires, on this thread, every manual timer whose time came.</summary>

@@ -10,7 +10,7 @@ import { startKit, kitEnv, tempDir, filesUnder } from './kit-client.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const STORED = ['memory', 'strategy', 'lesson', 'pattern', 'news'];
-const TOOLS = ['status', 'add_item', 'add_turn', 'trust', 'search', 'list', 'update', 'delete', 'wipe'];
+const TOOLS = ['status', 'add_item', 'add_turn', 'trust', 'search', 'list', 'ids', 'update', 'delete', 'wipe', 'rebuild'];
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 let fake;
@@ -288,6 +288,175 @@ describe('items and search', () => {
     assert.equal((await started.ok('status', {})).store.matches, false);
     await started.close();
   });
+
+  it('add_item replaces every copy stored before under the same kind and item id', async () => {
+    const started = await ready(tempDir());
+    const first = await started.ok('add_item', { kind: 'memory', item_id: 'm1', origin: 'user', trusted: true, text: 'Leverage at most 2x' });
+    assert.equal(first.replaced, 0);
+    // A copy the app never noted, then the app's retry: each add replaces what was there, so one copy
+    // is left, the newest.
+    assert.equal((await started.ok('add_item', { kind: 'memory', item_id: 'm1', origin: 'user', trusted: true, text: 'Leverage at most 3x' })).replaced, 1);
+    const last = await started.ok('add_item', { kind: 'memory', item_id: 'm1', origin: 'user', trusted: true, text: 'Leverage at most 4x' });
+    assert.equal(last.replaced, 1);
+    // The same item id of another kind, another item id, and an item without one stay.
+    await started.ok('add_item', { kind: 'lesson', item_id: 'm1', origin: 'app', trusted: true, text: 'A lesson with the same id' });
+    await started.ok('add_item', { kind: 'memory', item_id: 'm2', origin: 'user', trusted: true, text: 'Another memory' });
+    await started.ok('add_item', { kind: 'news', item_id: null, origin: 'web', trusted: false, text: 'News one' });
+    assert.equal((await started.ok('add_item', { kind: 'news', item_id: null, origin: 'web', trusted: false, text: 'News two' })).replaced, 0);
+    const memories = (await started.ok('list', { kind: 'memory', limit: 10 })).items;
+    assert.deepEqual(memories.map((item) => [item.item_id, item.text]).sort(), [['m1', 'Leverage at most 4x'], ['m2', 'Another memory']]);
+    assert.equal(memories.find((item) => item.item_id === 'm1').id, last.ids[0]);
+    assert.equal((await started.ok('list', { kind: 'lesson', limit: 10 })).items.length, 1);
+    assert.equal((await started.ok('list', { kind: 'news', limit: 10 })).items.length, 2);
+    await started.close();
+  });
+
+  it('ids lists every item of a kind without its text', async () => {
+    const started = await ready(tempDir(), chat());
+    const marker = 'QZIDSMARKER';
+    const { ids } = await started.ok('add_item', { kind: 'strategy', item_id: 's1', origin: 'import', trusted: false, text: `${marker} breakout` });
+    const fact = (await started.ok('add_turn', { session_id: 's', user: 'I trade ETH on Mondays', assistant: '' })).facts[0].id;
+    const strategies = await started.ok('ids', { kind: 'strategy' });
+    assert.equal(strategies.items.length, 1);
+    assert.deepEqual(Object.keys(strategies.items[0]).sort(), ['created_at', 'id', 'item_id', 'trusted']);
+    assert.deepEqual({ ...strategies.items[0], created_at: null }, { id: ids[0], item_id: 's1', trusted: false, created_at: null });
+    assert.ok(!Number.isNaN(Date.parse(strategies.items[0].created_at)));
+    assert.ok(!JSON.stringify(strategies).includes(marker), 'no text');
+    assert.deepEqual((await started.ok('ids', { kind: 'fact' })).items.map((item) => [item.id, item.item_id, item.trusted]), [[fact, null, false]]);
+    assert.deepEqual((await started.ok('ids', { kind: 'news' })).items, []);
+    await started.close();
+  });
+});
+
+describe('rebuild', () => {
+  it('moves the facts to a store of the new embedding model and drops the mirrored items', async () => {
+    const dataDir = tempDir();
+    const sessionMarker = 'QZSESSIONMARKER';
+    let started = await ready(dataDir, chat('fake-ok', { MEMORY_KIT_EMBED_MODEL: 'fake-embed-32' }));
+    const one = (await started.ok('add_turn', { session_id: sessionMarker, user: 'I keep my stops tight on ETH', assistant: '' })).facts[0];
+    const two = (await started.ok('add_turn', { session_id: 'other', user: 'I avoid memecoins', assistant: '' })).facts[0];
+    await started.ok('trust', { ids: [one.id] });
+    await started.ok('add_item', { kind: 'memory', item_id: 'm1', origin: 'user', trusted: true, text: 'Built with the small model' });
+    await started.close();
+
+    started = await ready(dataDir, chat('fake-ok', { MEMORY_KIT_EMBED_MODEL: 'fake-embed-48' }));
+    assert.equal((await started.ok('status', {})).store.matches, false);
+    const embedBefore = fake.stats.embed;
+    assert.deepEqual(await started.ok('rebuild', {}), { kept: 2 });
+    assert.equal(fake.stats.embed - embedBefore, 2, 'one embedding per fact, none for the old rows');
+    const status = await started.ok('status', {});
+    assert.deepEqual(status.store, { model: 'fake-embed-48', dimension: 48, matches: true });
+    assert.equal(status.count, 2);
+    const facts = (await started.ok('list', { kind: 'fact', limit: 10 })).items;
+    assert.deepEqual(facts.map((item) => [item.text, item.trusted, item.origin, item.kind]).sort(), [
+      [one.text, true, 'provider', 'fact'],
+      [two.text, false, 'provider', 'fact'],
+    ].sort());
+    assert.deepEqual((await started.ok('list', { kind: 'memory', limit: 10 })).items, [], 'mirrored items are fed again by the app');
+    const found = await started.ok('search', { query: 'stops on ETH', limit: 5, kinds: ['fact'], trusted_only: true });
+    assert.deepEqual(found.results.map((r) => r.text), [one.text]);
+    await started.close();
+    const vectors = filesUnder(dataDir).find((f) => f.file.endsWith(`${path.sep}vectors.db`)).bytes;
+    assert.ok(vectors.includes(Buffer.from(sessionMarker)), 'the session id is kept');
+    assert.ok(!fs.existsSync(path.join(dataDir, 'store.rebuild')), 'nothing is left beside the store');
+
+    // A restart with the new model finds a store that matches.
+    started = await ready(dataDir, chat('fake-ok', { MEMORY_KIT_EMBED_MODEL: 'fake-embed-48' }));
+    assert.equal((await started.ok('status', {})).store.matches, true);
+    await started.close();
+  });
+
+  it('changes nothing when the embedding server fails during it', async () => {
+    const dataDir = tempDir();
+    let started = await ready(dataDir, chat('fake-ok', { MEMORY_KIT_EMBED_MODEL: 'fake-embed-32' }));
+    await started.ok('add_turn', { session_id: 's', user: 'I keep my stops tight on ETH', assistant: '' });
+    await started.close();
+
+    const own = await startFakeOpenAI();
+    const { port } = own;
+    started = await ready(dataDir, { MEMORY_KIT_EMBED_URL: own.url, MEMORY_KIT_EMBED_MODEL: 'fake-embed-48' });
+    assert.equal((await started.ok('status', {})).store.matches, false);
+    await own.close();
+    const failed = await started.call('rebuild', {});
+    assert.equal(failed.isError, true);
+    assert.equal(failed.body.error, 'model_server');
+    const back = await startFakeOpenAI({ port });
+    try {
+      const status = await started.ok('status', {});
+      assert.deepEqual(status.store, { model: 'fake-embed-32', dimension: 32, matches: false });
+      assert.equal((await started.ok('list', { kind: 'fact', limit: 10 })).items.length, 1, 'the old store holds its fact');
+      assert.ok(!fs.existsSync(path.join(dataDir, 'store.rebuild')));
+    } finally {
+      await started.close();
+      await back.close();
+    }
+  });
+
+  /** A store of the small model with two facts, then a kit of the bigger model, started with `options`. */
+  async function storeToRebuild(dataDir, options = {}) {
+    const small = await ready(dataDir, chat('fake-ok', { MEMORY_KIT_EMBED_MODEL: 'fake-embed-32' }));
+    await small.ok('add_turn', { session_id: 's', user: 'I keep my stops tight on ETH', assistant: '' });
+    await small.ok('add_turn', { session_id: 's', user: 'I avoid memecoins', assistant: '' });
+    await small.close();
+    return ready(dataDir, chat('fake-ok', { MEMORY_KIT_EMBED_MODEL: 'fake-embed-48', ...options.env }), options.kit);
+  }
+
+  const swapFault = (fault) => ({
+    env: { SWAP_FAULT: fault },
+    kit: { nodeArgs: ['--import', pathToFileURL(path.join(here, 'fixtures', 'swap-fault.mjs')).href] },
+  });
+
+  /** Asserts the store is the small model's, with both facts, and nothing of a swap is left beside it. */
+  async function assertOldStore(started, dataDir) {
+    assert.deepEqual((await started.ok('status', {})).store, { model: 'fake-embed-32', dimension: 32, matches: false });
+    assert.equal((await started.ok('list', { kind: 'fact', limit: 10 })).items.length, 2, 'the old store holds its facts');
+    for (const leftover of ['store.rebuild', 'store.old', path.join('store', 'rebuilt')]) {
+      assert.ok(!fs.existsSync(path.join(dataDir, leftover)), `no ${leftover}`);
+    }
+  }
+
+  it('keeps the old store, facts and all, when the new one cannot be put in its place', async () => {
+    const dataDir = tempDir();
+    const started = await storeToRebuild(dataDir, swapFault('fail-place'));
+    const failed = await started.call('rebuild', {});
+    assert.equal(failed.isError, true);
+    assert.equal(failed.body.error, 'store');
+    await assertOldStore(started, dataDir);
+    // The next try, without the fault, goes through.
+    assert.deepEqual(await started.ok('rebuild', {}), { kept: 2 });
+    assert.deepEqual((await started.ok('status', {})).store, { model: 'fake-embed-48', dimension: 48, matches: true });
+    await started.close();
+  });
+
+  it('puts the old store back at the next start when the kit ended before the new one was in place', async () => {
+    const dataDir = tempDir();
+    const dying = await storeToRebuild(dataDir, swapFault('exit-before-place'));
+    dying.request('tools/call', { name: 'rebuild', arguments: {} });
+    assert.equal((await dying.exited).code, 9);
+    assert.ok(fs.existsSync(path.join(dataDir, 'store.old')), 'the old store was put aside');
+    assert.ok(!fs.existsSync(path.join(dataDir, 'store')), 'and nothing is in its place');
+
+    const started = await ready(dataDir, chat('fake-ok', { MEMORY_KIT_EMBED_MODEL: 'fake-embed-48' }));
+    await assertOldStore(started, dataDir);
+    await started.close();
+  });
+
+  it('keeps the new store at the next start when the kit ended after it was in place', async () => {
+    const dataDir = tempDir();
+    const dying = await storeToRebuild(dataDir, swapFault('exit-after-place'));
+    dying.request('tools/call', { name: 'rebuild', arguments: {} });
+    assert.equal((await dying.exited).code, 9);
+    assert.ok(fs.existsSync(path.join(dataDir, 'store.old')), 'the old store was not yet removed');
+
+    const started = await ready(dataDir, chat('fake-ok', { MEMORY_KIT_EMBED_MODEL: 'fake-embed-48' }));
+    const status = await started.ok('status', {});
+    assert.deepEqual(status.store, { model: 'fake-embed-48', dimension: 48, matches: true });
+    assert.equal((await started.ok('list', { kind: 'fact', limit: 10 })).items.length, 2);
+    for (const leftover of ['store.rebuild', 'store.old', path.join('store', 'rebuilt')]) {
+      assert.ok(!fs.existsSync(path.join(dataDir, leftover)), `no ${leftover}`);
+    }
+    await started.close();
+  });
 });
 
 describe('add_turn', () => {
@@ -330,6 +499,25 @@ describe('add_turn', () => {
     const listed = (await started.ok('list', { kind: 'fact', limit: 10 })).items;
     assert.deepEqual(listed.map((item) => item.text), [SAME_FACT]);
     await started.close();
+  });
+
+  it('answers busy when 20 turns wait already, and takes turns again once the queue is shorter', async () => {
+    const started = await ready(tempDir(), chat('fake-slow-1500'));
+    const queued = Array.from({ length: 21 }, (_, i) => started.call('add_turn', { session_id: `s${i}`, user: `I like coin ${i}`, assistant: '' }));
+    const t0 = Date.now();
+    const refused = await started.call('add_turn', { session_id: 'late', user: 'I like SOL', assistant: '' });
+    assert.equal(refused.isError, true);
+    assert.equal(refused.body.error, 'busy');
+    assert.ok(Date.now() - t0 < 1000, 'answered at once, not after the queue');
+    // The first turn ends: one place is free again.
+    assert.equal((await queued[0]).isError, false);
+    const taken = started.call('add_turn', { session_id: 'later', user: 'I like ADA', assistant: '' });
+    // A busy answer comes at once; a turn that was taken waits in the queue.
+    assert.equal(await Promise.race([taken.then(() => 'answered', () => 'answered'), delay(500).then(() => 'queued')]), 'queued');
+    assert.ok(started.stderrLines.some((line) => line.includes("'add_turn' failed: busy")), 'logged by code');
+    assertCleanStreams(started, ['I like SOL', 'I like ADA']);
+    started.kill();
+    await Promise.allSettled([...queued, taken]);
   });
 
   it('lets other calls run while a turn waits for the chat model', async () => {
@@ -447,6 +635,11 @@ describe('safety', () => {
       { MEMORY_KIT_EMBED_MODEL: '' },
       { MEMORY_KIT_EMBED_DIMENSION: 'abc' },
       { MEMORY_KIT_CHAT_URL: fake.url, MEMORY_KIT_CHAT_MODEL: 'fake-ok', MEMORY_KIT_CHAT_TIMEOUT_MS: '10' },
+      // Ollama cloud models: served on localhost, run at another company.
+      { MEMORY_KIT_CHAT_URL: fake.url, MEMORY_KIT_CHAT_MODEL: 'gpt-oss:120b-cloud' },
+      { MEMORY_KIT_CHAT_URL: fake.url, MEMORY_KIT_CHAT_MODEL: 'GLM-4.6-Cloud' },
+      { MEMORY_KIT_EMBED_MODEL: 'embed-64:cloud' },
+      { MEMORY_KIT_EMBED_MODEL: 'qwen3-embedding:8b-cloud-preview' },
     ];
     for (const change of cases) {
       const started = startKit({ env: { ...good, ...change } });
@@ -456,6 +649,10 @@ describe('safety', () => {
       assert.equal(started.stderrLines.length, 1);
       assert.match(started.stderrLines[0], /^memory-kit: error /);
     }
+    // "cloud" in the name of a local model is not a cloud model.
+    const local = await ready(tempDir(), { MEMORY_KIT_EMBED_MODEL: 'cloudy-embed-64' });
+    assert.equal((await local.ok('status', {})).ready, true);
+    await local.close();
   });
 
   it('refuses every connection off this computer from inside the process', async () => {
@@ -473,6 +670,12 @@ describe('safety', () => {
       httpGet: refused,
       dnsLookup: refused,
       dnsPromises: refused,
+      uncPipe: refused,
+      uncPipeSlashes: refused,
+      pipeDotDot: refused,
+      pipeDotDotSlashes: refused,
+      tlsUncPipe: refused,
+      localPipe: 'allowed',
       loopback: 'allowed',
     });
     assert.equal((await started.ok('status', {})).ready, true);
@@ -517,6 +720,8 @@ describe('safety', () => {
       ['delete', { ids: null }],
       ['delete', { ids: Array.from({ length: 501 }, (_, i) => `id${i}`) }],
       ['wipe', { kind: 'everything' }],
+      ['ids', {}],
+      ['ids', { kind: 'secret' }],
       ['no_such_tool', {}],
       ['status', [1, 2]],
       ['status', 'text'],
@@ -570,6 +775,23 @@ describe('safety', () => {
     }
     const vectors = files.find((f) => f.file.endsWith('vectors.db')).bytes;
     assert.ok(vectors.includes(Buffer.from(`User said: I prefer ${userMarker} setups`)), 'the fact is stored');
+  });
+
+  it('leaves no text of a deleted memory in the store files', async () => {
+    const dataDir = tempDir();
+    const marker = 'QZDELETEDMARKER';
+    const kept = 'A memory that stays';
+    const started = await ready(dataDir, chat());
+    await started.ok('add_item', { kind: 'memory', item_id: 'k', origin: 'user', trusted: true, text: kept });
+    const gone = (await started.ok('add_item', { kind: 'memory', item_id: 'g', origin: 'user', trusted: true, text: `Forget ${marker} soon` })).ids[0];
+    const fact = (await started.ok('add_turn', { session_id: 's', user: `I like ${marker} setups`, assistant: '' })).facts[0].id;
+    await started.ok('add_item', { kind: 'news', item_id: 'n', origin: 'web', trusted: false, text: `News about ${marker} today` });
+    assert.deepEqual(await started.ok('delete', { ids: [gone, fact] }), { deleted: 2 });
+    assert.deepEqual(await started.ok('wipe', { kind: 'news' }), { deleted: 1 });
+    assert.equal((await started.close()).code, 0);
+    const files = filesUnder(path.join(dataDir, 'store'));
+    for (const { file, bytes } of files) assert.ok(!bytes.includes(Buffer.from(marker)), `${file} holds no deleted text`);
+    assert.ok(files.find((f) => f.file.endsWith('vectors.db')).bytes.includes(Buffer.from(kept)), 'control: what stays is there');
   });
 
   it('exits 0 when stdin closes, also with a turn under way', async () => {

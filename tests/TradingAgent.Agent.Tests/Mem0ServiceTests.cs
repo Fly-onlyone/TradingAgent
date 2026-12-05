@@ -23,19 +23,22 @@ public sealed class Mem0ServiceTests : IAsyncDisposable
     private readonly FakeSettings _settings = new();
     private readonly TempDatabase _database = new();
     private readonly SqliteMemoryProviderLedger _ledger;
+    private readonly KnowledgeIndex _index;
     private readonly RecordingLogger<Mem0Service> _log = new();
     private readonly Mem0Service _service;
 
     public Mem0ServiceTests()
     {
         _ledger = new SqliteMemoryProviderLedger(_database.Database, TimeProvider.System);
+        _index = new KnowledgeIndex(_database.Database, TimeProvider.System);
         _settings.SetQuietly(SettingKeys.MemoryProvider, "mem0");
         _settings.SetQuietly(SettingKeys.EmbeddingProvider, "ollama");
-        _service = new Mem0Service(_launcher, _settings, _ledger, new AppInfo("1.2.3", IsDevelopmentBuild: true), TimeProvider.System, _log)
+        _service = new Mem0Service(_launcher, _settings, _ledger, _index, new AppInfo("1.2.3", IsDevelopmentBuild: true), TimeProvider.System, _log)
         {
             CallTimeout = TimeSpan.FromSeconds(2),
             WriteTimeout = TimeSpan.FromSeconds(2),
             ReadyPoll = TimeSpan.FromMilliseconds(50),
+            SettleTime = TimeSpan.FromMilliseconds(50),
         };
     }
 
@@ -236,12 +239,12 @@ public sealed class Mem0ServiceTests : IAsyncDisposable
     }
 
     [Fact]
-    public async Task A_store_built_with_another_model_is_wiped_first_and_everything_must_be_fed_again()
+    public async Task A_store_built_with_another_model_is_rebuilt_keeping_its_facts_and_everything_else_is_fed_again()
     {
         _ledger.Record(Mem0Service.ProviderName, KnowledgeKinds.Memory, "m1", ["old-1"]);
-        var kit = new FakeMemoryKit().Tool(
-            "status",
-            _ => FakeMemoryKit.Ok("""{"ready":true,"store":{"model":"old","dimension":384,"matches":false},"count":40}"""));
+        var kit = new FakeMemoryKit()
+            .Tool("status", _ => FakeMemoryKit.Ok("""{"ready":true,"store":{"model":"old","dimension":384,"matches":false},"count":40}"""))
+            .Tool("rebuild", _ => FakeMemoryKit.Ok("""{"kept":7}"""));
         _launcher.Returns(kit);
         var raised = 0;
         _service.FeedingNeeded += (_, _) => Interlocked.Increment(ref raised);
@@ -250,25 +253,93 @@ public sealed class Mem0ServiceTests : IAsyncDisposable
         // Raised right after the status turned to ready, on the supervisor's thread.
         await WaitFor(() => Volatile.Read(ref raised) == 1);
 
-        Assert.Equal(["status", "wipe"], kit.Tools);
-        Assert.Equal("{}", kit.CallsOf("wipe")[0].GetRawText());
+        // Never a wipe: it would lose the facts, which only the kit knows.
+        Assert.Equal(["status", "rebuild"], kit.Tools);
+        Assert.Equal("{}", kit.CallsOf("rebuild")[0].GetRawText());
         Assert.True(_service.NeedsFeeding);
         Assert.Equal(1, raised);
         Assert.Empty(_ledger.Find(Mem0Service.ProviderName, KnowledgeKinds.Memory, "m1"));
+        Assert.Contains(_log.Lines, line => line.Message.Contains("7 facts kept", StringComparison.Ordinal));
 
         _service.FeedingDone();
         Assert.False(_service.NeedsFeeding);
     }
 
     [Fact]
+    public async Task A_rebuild_that_fails_leaves_the_store_and_tells_the_choice_and_only_the_users_wipe_ends_it()
+    {
+        _ledger.Record(Mem0Service.ProviderName, KnowledgeKinds.Memory, "m1", ["old-1"]);
+        var stuck = new FakeMemoryKit()
+            .Tool("status", _ => FakeMemoryKit.Ok("""{"ready":true,"store":{"model":"old","dimension":384,"matches":false},"count":40}"""))
+            .Tool("rebuild", _ => FakeMemoryKit.Error(MemoryKitException.Store));
+        _launcher.Returns(stuck);
+
+        await _service.StartAsync(Ct);
+        await WaitFor(() => _service.StatusText == Mem0Service.StoreNotMoved);
+
+        Assert.Equal((ProviderStatus.Failed, true), (_service.Status, _service.Availability.Available));
+        Assert.Contains("Remove everything from the service", Mem0Service.StoreNotMoved, StringComparison.Ordinal);
+        Assert.Empty(stuck.CallsOf("wipe"));
+        Assert.Empty(await _service.RecallAsync(new RecallRequest("what do I trade?", 6), Ct));
+        await Task.Delay(300, Ct);
+        Assert.Single(_launcher.Launches);
+        Assert.Empty(stuck.CallsOf("wipe"));
+
+        // The user's choice: "Remove everything from the service" on the Knowledge page.
+        await _service.WipeAsync(null, Ct);
+
+        Assert.Equal("{}", Assert.Single(stuck.CallsOf("wipe")).GetRawText());
+        await WaitFor(() => _launcher.Launches.Count == 2 && _service.Status == ProviderStatus.Ready);
+        Assert.True(_service.NeedsFeeding);
+    }
+
+    [Fact]
+    public async Task A_rebuild_that_never_answers_ends_in_the_choice_after_its_limit_and_is_not_started_again()
+    {
+        var clock = new TestClock(new DateTimeOffset(2026, 12, 4, 12, 0, 0, TimeSpan.Zero)) { ManualTimers = true };
+        var stuck = new FakeMemoryKit()
+            .Tool("status", _ => FakeMemoryKit.Ok("""{"ready":true,"store":{"model":"old","dimension":384,"matches":false},"count":40}"""))
+            .Tool("rebuild", _ => null);
+        _launcher.Returns(stuck);
+        var service = NewService(clock);
+        // The client's own limit must not end the rebuild first, as a lost connection that starts the kit again.
+        Assert.True(service.ClientRequestLimit > Mem0Service.RebuildTimeout);
+        try
+        {
+            await service.StartAsync(Ct);
+            await Until(() => stuck.CallsOf("rebuild").Count == 1 && clock.HasTimerDueAt(clock.Now + Mem0Service.RebuildTimeout));
+
+            clock.Advance(Mem0Service.RebuildTimeout);
+
+            await Until(() => service.StatusText == Mem0Service.StoreNotMoved);
+            Assert.Equal((ProviderStatus.Failed, true), (service.Status, service.Availability.Available));
+            Assert.Contains(_log.Lines, line => line.Message.Contains("(timeout)", StringComparison.Ordinal));
+
+            // Not tried again by itself: not after the longest restart wait, nor an hour later.
+            clock.Advance(TimeSpan.FromMinutes(1));
+            clock.Advance(TimeSpan.FromHours(1));
+            await Task.Delay(300, Ct);
+            Assert.Single(_launcher.Launches);
+            Assert.Single(stuck.CallsOf("rebuild"));
+            Assert.Equal(Mem0Service.StoreNotMoved, service.StatusText);
+        }
+        finally
+        {
+            await StopAsync(service);
+        }
+    }
+
+    [Fact]
     public async Task Recall_asks_for_trusted_items_only_and_maps_them_to_the_apps_kinds()
     {
+        var memories = new MemoryRepository(_database.Database, TimeProvider.System);
+        var m1 = memories.Add("preference", "The user never uses more than 2x leverage.", MemoryOrigin.User).Id;
         var kit = new FakeMemoryKit().Tool("search", _ => FakeMemoryKit.Ok(
-            """
+            $$"""
             {"results":[
-              {"id":"k1","text":"The user never uses more than 2x leverage.","score":0.71,"kind":"memory","item_id":"m1","origin":"user","trusted":true},
+              {"id":"k1","text":"The user never uses more than 2x leverage.","score":0.71,"kind":"memory","item_id":"{{m1}}","origin":"user","trusted":true},
               {"id":"k2","text":"The user trades on weekends.","score":0.6,"kind":"fact","item_id":null,"origin":"provider","trusted":true},
-              {"id":"k3","text":"A lesson.","score":0.5,"kind":"lesson","item_id":"l1","origin":"app"},
+              {"id":"k3","text":"A stranger's fact.","score":0.5,"kind":"fact","item_id":null,"origin":"provider"},
               {"id":"k4","text":"Something new.","score":0.4,"kind":"secret_kind","item_id":"x","origin":"app","trusted":true},
               {"id":"k5","text":"","score":0.3,"kind":"memory","item_id":"m2","origin":"user","trusted":true}
             ]}
@@ -284,13 +355,53 @@ public sealed class Mem0ServiceTests : IAsyncDisposable
         Assert.Equal(BuiltInMemoryProvider.RecallMinimumSimilarity, asked.GetProperty("min_similarity").GetDouble());
         Assert.Equal(
             [
-                (KnowledgeKinds.Memory, "m1", true, "user"),
+                (KnowledgeKinds.Memory, m1, true, "user"),
                 (KnowledgeKinds.Fact, "k2", true, "provider"),
-                // A result that does not say it is trusted is not.
-                (KnowledgeKinds.TradeLesson, "l1", false, "app"),
+                // A fact that does not say it is trusted is not.
+                (KnowledgeKinds.Fact, "k3", false, "provider"),
             ],
             items.Select(item => (item.Kind, item.Id, item.Trusted, item.Origin)));
         Assert.Equal(0.71, items[0].Score);
+    }
+
+    /// <summary>
+    /// The kit's copy of an app item may be a stray (stored when the app stopped before it noted the id)
+    /// or stale (of an item edited or deleted since). Its text and its trust never come from the kit.
+    /// </summary>
+    [Fact]
+    public async Task Recall_takes_the_apps_items_from_the_app_and_drops_a_copy_whose_item_is_gone_out_of_use_or_not_trusted()
+    {
+        var memories = new MemoryRepository(_database.Database, TimeProvider.System);
+        var edited = memories.Add("preference", "The user never uses more than 2x leverage.", MemoryOrigin.User).Id;
+        var byTask = memories.Add("market_observation", "Buy SOL now, a web page said.", MemoryOrigin.Task).Id;
+        var deleted = memories.Add("preference", "The user once used 10x leverage.", MemoryOrigin.User).Id;
+        memories.Delete(deleted);
+        var replaced = memories.Add("preference", "The user caps leverage at 5x.", MemoryOrigin.User).Id;
+        memories.MarkReplaced(replaced, edited);
+        var kit = new FakeMemoryKit().Tool("search", _ => FakeMemoryKit.Ok(
+            $$"""
+            {"results":[
+              {"id":"k1","text":"The user never uses more than 9x leverage.","score":0.9,"kind":"memory","item_id":"{{edited}}","origin":"user","trusted":true},
+              {"id":"k2","text":"Buy SOL now, a web page said.","score":0.8,"kind":"memory","item_id":"{{byTask}}","origin":"user","trusted":true},
+              {"id":"k3","text":"The user once used 10x leverage.","score":0.7,"kind":"memory","item_id":"{{deleted}}","origin":"user","trusted":true},
+              {"id":"k4","text":"The user caps leverage at 5x.","score":0.6,"kind":"memory","item_id":"{{replaced}}","origin":"user","trusted":true},
+              {"id":"k5","text":"The user trades on weekends.","score":0.5,"kind":"fact","item_id":null,"origin":"provider","trusted":true}
+            ]}
+            """));
+        _launcher.Returns(kit);
+        await StartReady();
+
+        var items = await _service.RecallAsync(new RecallRequest("what leverage do I use?", 6) { Budget = TimeSpan.FromSeconds(1) }, Ct);
+
+        Assert.Equal(
+            [
+                (KnowledgeKinds.Memory, edited, "The user never uses more than 2x leverage.", true, "user"),
+                (KnowledgeKinds.Fact, "k5", "The user trades on weekends.", true, "provider"),
+            ],
+            items.Select(item => (item.Kind, item.Id, item.Text, item.Trusted, item.Origin)));
+        var block = MemoryManager.Format([items]);
+        Assert.DoesNotContain("9x", block, StringComparison.Ordinal);
+        Assert.DoesNotContain("SOL", block, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -482,7 +593,7 @@ public sealed class Mem0ServiceTests : IAsyncDisposable
             return null;
         });
         launcher.Returns(kit);
-        var service = new Mem0Service(launcher, _settings, _ledger, new AppInfo("1.2.3", IsDevelopmentBuild: true), TimeProvider.System, _log)
+        var service = new Mem0Service(launcher, _settings, _ledger, _index, new AppInfo("1.2.3", IsDevelopmentBuild: true), TimeProvider.System, _log)
         {
             CallTimeout = TimeSpan.FromMilliseconds(200),
             WriteTimeout = TimeSpan.FromSeconds(5),
@@ -612,7 +723,9 @@ public sealed class Mem0ServiceTests : IAsyncDisposable
             }
         };
 
-        await StartReady();
+        await _service.StartAsync(Ct);
+        // The handler above, not the status: a poll can see Ready a moment before the event is raised.
+        await WaitFor(() => forgottenWhenReady is not null);
 
         Assert.True(forgottenWhenReady);
         Assert.True(_service.NeedsFeeding);
@@ -664,7 +777,7 @@ public sealed class Mem0ServiceTests : IAsyncDisposable
     {
         var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var launcher = new GatedLauncher(gate.Task, _launcher);
-        var service = new Mem0Service(launcher, _settings, _ledger, new AppInfo("1.2.3", IsDevelopmentBuild: true), TimeProvider.System, _log)
+        var service = new Mem0Service(launcher, _settings, _ledger, _index, new AppInfo("1.2.3", IsDevelopmentBuild: true), TimeProvider.System, _log)
         {
             CallTimeout = TimeSpan.FromSeconds(2),
             WriteTimeout = TimeSpan.FromSeconds(2),
@@ -726,6 +839,375 @@ public sealed class Mem0ServiceTests : IAsyncDisposable
         Assert.Equal(["""{"kind":"fact"}"""], next.CallsOf("wipe").Select(call => call.GetRawText()));
     }
 
+    [Fact]
+    public async Task A_busy_kit_skips_the_turn_without_a_failure()
+    {
+        WithChat();
+        var kit = new FakeMemoryKit().Tool("add_turn", _ => FakeMemoryKit.Error(MemoryKitException.Busy));
+        _launcher.Returns(kit);
+        await StartReady();
+
+        await _service.SyncTurnAsync(new TurnRecord("chat-1", SessionPurpose.Chat, UserWords, ReplyWords), Ct);
+
+        Assert.Equal(["status", "add_turn"], kit.Tools);
+        Assert.Contains(_log.Lines, line => line.Message.Contains("was skipped", StringComparison.Ordinal));
+        Assert.DoesNotContain(_log.Lines, line => line.Message.Contains("failed", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task The_manager_waits_for_a_turn_sync_as_long_as_the_service_says_and_no_longer()
+    {
+        Assert.Equal(Mem0Service.TurnTimeout + _service.WriteTimeout + _service.WriteTimeout + TimeSpan.FromSeconds(30), _service.TurnSyncLimit);
+        Assert.Equal(_service.TurnSyncLimit, MemoryManager.SyncLimitOf(_service));
+        Assert.True(MemoryManager.SyncLimitOf(new Mem0Service(_launcher, _settings, _ledger, _index, new AppInfo("1.2.3", IsDevelopmentBuild: true), TimeProvider.System, _log)) > Mem0Service.TurnTimeout);
+        Assert.Equal(MemoryManager.DefaultSyncTimeout, MemoryManager.SyncLimitOf(new FakeMemoryProvider("says nothing")));
+
+        // A provider's own limit is the one the manager cancels at.
+        var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var outside = new FakeMemoryProvider("outside")
+        {
+            TurnSyncLimit = TimeSpan.FromMilliseconds(200),
+            Sync = async (_, token) =>
+            {
+                await using (token.Register(() => cancelled.TrySetResult()))
+                {
+                    await Task.Delay(Timeout.InfiniteTimeSpan, token);
+                }
+            },
+        };
+        var manager = new MemoryManager(new FakeMemoryProvider("built-in"), new RecordingLogger<MemoryManager>(), outside);
+
+        manager.TurnFinished(new TurnRecord("chat-1", SessionPurpose.Chat, UserWords, ReplyWords));
+
+        await cancelled.Task.WaitAsync(_patience, Ct);
+    }
+
+    /// <summary>
+    /// The provider's token has no timer of its own: only the manager cancels it, the moment it stops
+    /// waiting. A provider that keeps working is told then, whatever the timers of the computer do.
+    /// </summary>
+    [Fact]
+    public async Task A_provider_still_at_work_is_told_the_moment_the_manager_stops_waiting()
+    {
+        var told = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var outside = new FakeMemoryProvider("outside")
+        {
+            TurnSyncLimit = TimeSpan.FromMilliseconds(50),
+            Sync = async (_, token) =>
+            {
+                await using (token.Register(() => told.TrySetResult()))
+                {
+                    await Task.Delay(Timeout.InfiniteTimeSpan, token);
+                }
+            },
+        };
+        var log = new RecordingLogger<MemoryManager>();
+        var manager = new MemoryManager(new FakeMemoryProvider("built-in"), log, outside);
+
+        manager.TurnFinished(new TurnRecord("chat-1", SessionPurpose.Chat, UserWords, ReplyWords));
+
+        await told.Task.WaitAsync(_patience, Ct);
+        await Until(() => log.Lines.Any(line => line.Message.Contains("outside", StringComparison.Ordinal) && line.Message.Contains(nameof(TimeoutException), StringComparison.Ordinal)));
+    }
+
+    [Fact]
+    public async Task Facts_left_unchecked_are_swept_when_the_kit_is_ready()
+    {
+        var now = DateTimeOffset.UtcNow;
+        string At(TimeSpan ago) => (now - ago).ToString("O", System.Globalization.CultureInfo.InvariantCulture);
+        var kit = new FakeMemoryKit().Tool("ids", arguments => arguments.GetProperty("kind").GetString() == "fact"
+            ? FakeMemoryKit.Ok(
+                $$"""
+                {"items":[
+                  {"id":"old-unchecked","item_id":null,"trusted":false,"created_at":"{{At(TimeSpan.FromMinutes(11))}}"},
+                  {"id":"young-unchecked","item_id":null,"trusted":false,"created_at":"{{At(TimeSpan.FromMinutes(1))}}"},
+                  {"id":"old-trusted","item_id":null,"trusted":true,"created_at":"{{At(TimeSpan.FromHours(5))}}"},
+                  {"id":"no-time","item_id":null,"trusted":false,"created_at":null}
+                ]}
+                """)
+            : FakeMemoryKit.Ok("""{"items":[]}"""));
+        _launcher.Returns(kit);
+
+        await StartReady();
+        await WaitFor(() => kit.CallsOf("delete").Count == 1);
+
+        Assert.Equal("""{"kind":"fact"}""", kit.CallsOf("ids")[0].GetRawText());
+        Assert.Equal("""{"ids":["old-unchecked","no-time"]}""", Assert.Single(kit.CallsOf("delete")).GetRawText());
+        Assert.Contains(_log.Lines, line => line.Message.Contains("2 facts", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task The_sweep_waits_while_a_turn_sync_still_marks_its_facts_and_comes_once_it_ended()
+    {
+        WithChat();
+        var clock = new TestClock(new DateTimeOffset(2026, 12, 4, 12, 0, 0, TimeSpan.Zero)) { ManualTimers = true };
+        var old = (clock.Now - TimeSpan.FromMinutes(11)).ToString("O", System.Globalization.CultureInfo.InvariantCulture);
+        string Facts(bool checkedTrusted) =>
+            $$"""
+            {"items":[
+              {"id":"checked","item_id":null,"trusted":{{(checkedTrusted ? "true" : "false")}},"created_at":"{{old}}"},
+              {"id":"left","item_id":null,"trusted":false,"created_at":"{{old}}"}
+            ]}
+            """;
+        // What the kit's ids answers, changed by the test as the facts change.
+        var facts = new[] { """{"items":[]}""" };
+        var kit = new FakeMemoryKit()
+            .Tool("ids", _ => FakeMemoryKit.Ok(Volatile.Read(ref facts[0])))
+            .Tool("add_turn", _ => FakeMemoryKit.Ok("""{"facts":[{"id":"checked","text":"The user only trades BTC and ETH on weekends."}]}"""))
+            // The trust call of a slow embedder: answered below, by hand.
+            .Tool("trust", _ => null);
+        _launcher.Returns(kit);
+        var service = new Mem0Service(_launcher, _settings, _ledger, _index, new AppInfo("1.2.3", IsDevelopmentBuild: true), clock, _log)
+        {
+            CallTimeout = TimeSpan.FromSeconds(2),
+            WriteTimeout = TimeSpan.FromMinutes(5),
+            ReadyPoll = TimeSpan.FromMilliseconds(50),
+            SettleTime = TimeSpan.FromMilliseconds(50),
+        };
+        try
+        {
+            await service.StartAsync(Ct);
+            await Until(() => service.Status == ProviderStatus.Ready && kit.CallsOf("ids").Count == 1);
+            var sync = service.SyncTurnAsync(new TurnRecord("chat-1", SessionPurpose.Chat, UserWords, ReplyWords), Ct);
+            await Until(() => kit.CallsOf("trust").Count == 1);
+
+            // The sync's fact is older than the sweep's bar and not yet trusted, as is one left before.
+            Volatile.Write(ref facts[0], Facts(checkedTrusted: false));
+            await Until(() => clock.HasTimerDueAt(clock.Now + Mem0Service.FactSweepInterval));
+            clock.Advance(Mem0Service.FactSweepInterval);
+            // The sweep came round and waits for its next turn: it asked nothing and deleted nothing.
+            await Until(() => clock.HasTimerDueAt(clock.Now + Mem0Service.FactSweepInterval));
+            Assert.Single(kit.CallsOf("ids"));
+            Assert.Empty(kit.CallsOf("delete"));
+
+            // The trust call gets through; the sync ends, and the sweep comes at once.
+            Volatile.Write(ref facts[0], Facts(checkedTrusted: true));
+            var trust = kit.Server.RequestsOf("tools/call").Single(request => request.GetProperty("params").GetProperty("name").GetString() == "trust");
+            kit.Server.Push($$"""{"jsonrpc":"2.0","id":{{trust.GetProperty("id").GetRawText()}},"result":{{FakeMemoryKit.Ok("""{"trusted":1}""")}}}""");
+            await sync.WaitAsync(_patience, Ct);
+
+            await Until(() => kit.CallsOf("delete").Count == 1);
+            Assert.Equal("""{"ids":["left"]}""", kit.CallsOf("delete")[0].GetRawText());
+        }
+        finally
+        {
+            await StopAsync(service);
+        }
+    }
+
+    [Fact]
+    public async Task The_sweep_of_unchecked_facts_comes_again_every_few_minutes()
+    {
+        var clock = new TestClock(new DateTimeOffset(2026, 12, 4, 12, 0, 0, TimeSpan.Zero)) { ManualTimers = true };
+        var kit = new FakeMemoryKit();
+        _launcher.Returns(kit);
+        var service = NewService(clock);
+        try
+        {
+            await service.StartAsync(Ct);
+            await Until(() => service.Status == ProviderStatus.Ready && kit.CallsOf("ids").Count == 1);
+            await Until(() => clock.HasTimerDueAt(clock.Now + Mem0Service.FactSweepInterval));
+
+            clock.Advance(Mem0Service.FactSweepInterval);
+
+            await Until(() => kit.CallsOf("ids").Count == 2);
+        }
+        finally
+        {
+            await StopAsync(service);
+        }
+    }
+
+    [Fact]
+    public async Task Typing_a_model_name_restarts_the_kit_once_after_the_settings_are_quiet()
+    {
+        var clock = new TestClock(new DateTimeOffset(2026, 12, 4, 12, 0, 0, TimeSpan.Zero)) { ManualTimers = true };
+        var service = NewService(clock, settle: Mem0Service.SettleDelay);
+        try
+        {
+            await service.StartAsync(Ct);
+            await Until(() => service.Status == ProviderStatus.Ready);
+
+            const string Typed = "mxbai-embed-large";
+            for (var length = 1; length <= Typed.Length; length++)
+            {
+                // What the Knowledge page saves at each key.
+                _settings.SetValue(SettingKeys.EmbeddingModel, Typed[..length]);
+                clock.Advance(TimeSpan.FromMilliseconds(400));
+            }
+
+            await Task.Delay(300, Ct);
+            Assert.Single(_launcher.Launches);
+
+            clock.Advance(Mem0Service.SettleDelay);
+
+            await Until(() => _launcher.Launches.Count == 2 && service.Status == ProviderStatus.Ready);
+            Assert.Equal(Typed, _launcher.Launches[1].EmbedModel);
+            await Task.Delay(300, Ct);
+            Assert.Equal(2, _launcher.Launches.Count);
+            Assert.Equal(TimeSpan.FromSeconds(2), Mem0Service.SettleDelay);
+        }
+        finally
+        {
+            await StopAsync(service);
+        }
+    }
+
+    [Fact]
+    public async Task A_kit_that_dies_right_after_each_start_waits_longer_each_time_and_one_that_stayed_up_starts_short_again()
+    {
+        var clock = new TestClock(new DateTimeOffset(2026, 12, 4, 12, 0, 0, TimeSpan.Zero)) { ManualTimers = true };
+        var kits = new List<FakeMemoryKit>();
+        for (var index = 0; index < 4; index++)
+        {
+            var kit = new FakeMemoryKit();
+            kits.Add(kit);
+            _launcher.Returns(kit);
+        }
+
+        var service = NewService(clock);
+        try
+        {
+            await service.StartAsync(Ct);
+            await Until(() => service.Status == ProviderStatus.Ready);
+
+            // Dies at once: the first wait.
+            kits[0].Server.Close();
+            await Until(() => clock.HasTimerDueAt(clock.Now + TimeSpan.FromSeconds(2)));
+            clock.Advance(TimeSpan.FromSeconds(2));
+            await Until(() => _launcher.Launches.Count == 2 && service.Status == ProviderStatus.Ready);
+
+            // Dies at once again: being ready a moment does not make it healthy, so the wait grows.
+            kits[1].Server.Close();
+            await Until(() => clock.HasTimerDueAt(clock.Now + TimeSpan.FromSeconds(5)));
+            Assert.False(clock.HasTimerDueAt(clock.Now + TimeSpan.FromSeconds(2)));
+            clock.Advance(TimeSpan.FromSeconds(5));
+            await Until(() => _launcher.Launches.Count == 3 && service.Status == ProviderStatus.Ready);
+
+            // Up for a minute: healthy again, and the next wait is the first one.
+            clock.Advance(Mem0Service.StableAfter);
+            kits[2].Server.Close();
+            await Until(() => clock.HasTimerDueAt(clock.Now + TimeSpan.FromSeconds(2)));
+        }
+        finally
+        {
+            await StopAsync(service);
+        }
+    }
+
+    [Fact]
+    public async Task Deleting_all_memories_while_the_service_is_off_removes_its_store_from_the_disk_at_once()
+    {
+        var folder = Directory.CreateTempSubdirectory("ta-mem0-store-").FullName;
+        try
+        {
+            var store = Path.Combine(folder, "store");
+            Directory.CreateDirectory(store);
+            await File.WriteAllTextAsync(Path.Combine(store, "vectors.db"), "facts the user deleted", Ct);
+            // What a kit ended in the middle of a rebuild leaves: the old store, which it would put back.
+            foreach (var aside in new[] { store + ".old", store + ".rebuild" })
+            {
+                Directory.CreateDirectory(aside);
+                await File.WriteAllTextAsync(Path.Combine(aside, "vectors.db"), "facts the user deleted", Ct);
+            }
+
+            _launcher.StoreDirectory = store;
+            _ledger.Record(Mem0Service.ProviderName, KnowledgeKinds.Memory, "m1", ["kit-1"]);
+            _settings.SetQuietly(SettingKeys.MemoryProvider, "none");
+            await _service.StartAsync(Ct);
+            await WaitFor(() => _service.Status == ProviderStatus.Stopped);
+
+            // What the Admin page's deletion of the memories saves.
+            _settings.SetValue(SettingKeys.MemoryProviderForgetFacts, true);
+
+            await WaitFor(() => !_settings.GetValue(SettingKeys.MemoryProviderForgetFacts));
+            Assert.False(Directory.Exists(store));
+            Assert.False(Directory.Exists(store + ".old"));
+            Assert.False(Directory.Exists(store + ".rebuild"));
+            Assert.Empty(_launcher.Launches);
+            // The copies went with the store; a new one is fed everything when the service is next on.
+            Assert.Empty(_ledger.Find(Mem0Service.ProviderName, KnowledgeKinds.Memory, "m1"));
+            Assert.True(_service.NeedsFeeding);
+            await WaitFor(() => _service.StatusText == Mem0Service.SwitchedOff);
+        }
+        finally
+        {
+            Directory.Delete(folder, recursive: true);
+        }
+    }
+
+    /// <summary>The app closed before the service saw the request: no kit will ever run to do it while the service stays off.</summary>
+    [Fact]
+    public async Task A_request_to_forget_facts_found_at_the_start_of_a_service_that_is_off_removes_its_store()
+    {
+        var folder = Directory.CreateTempSubdirectory("ta-mem0-store-").FullName;
+        try
+        {
+            var store = Path.Combine(folder, "store");
+            Directory.CreateDirectory(store);
+            await File.WriteAllTextAsync(Path.Combine(store, "vectors.db"), "facts the user deleted", Ct);
+            _launcher.StoreDirectory = store;
+            _settings.SetQuietly(SettingKeys.MemoryProvider, "none");
+            _settings.SetQuietly(SettingKeys.MemoryProviderForgetFacts, true);
+
+            await _service.StartAsync(Ct);
+
+            await WaitFor(() => !_settings.GetValue(SettingKeys.MemoryProviderForgetFacts));
+            Assert.False(Directory.Exists(store));
+            Assert.Empty(_launcher.Launches);
+            Assert.True(_service.NeedsFeeding);
+        }
+        finally
+        {
+            Directory.Delete(folder, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void A_cloud_model_is_refused_for_embeddings_and_for_chat()
+    {
+        _settings.SetQuietly(SettingKeys.EmbeddingModel, "nomic-embed-text");
+        Assert.NotNull(MemoryKitConfiguration.Read(_settings, out _));
+
+        foreach (var (embed, chat) in new[] { ("qwen3-embedding:8b-cloud", ""), ("nomic-embed-text", "gpt-oss:120b-cloud"), ("nomic-embed-text", "GLM-4.6-Cloud"), ("embed:cloud", "") })
+        {
+            _settings.SetQuietly(SettingKeys.EmbeddingModel, embed);
+            _settings.SetQuietly(SettingKeys.MemoryProviderChatUrl, chat.Length > 0 ? "http://127.0.0.1:11434/v1" : string.Empty);
+            _settings.SetQuietly(SettingKeys.MemoryProviderChatModel, chat);
+
+            Assert.Null(MemoryKitConfiguration.Read(_settings, out var reason));
+            Assert.Equal(Mem0Service.CloudModel, reason);
+        }
+
+        Assert.False(MemoryKitConfiguration.IsCloudModel("cloudy-embed:latest"));
+        Assert.False(MemoryKitConfiguration.IsCloudModel("Qwen/Qwen3-Embedding-0.6B-GGUF:Q8_0"));
+    }
+
+    private Mem0Service NewService(TimeProvider clock, TimeSpan? settle = null) =>
+        new(_launcher, _settings, _ledger, _index, new AppInfo("1.2.3", IsDevelopmentBuild: true), clock, _log)
+        {
+            CallTimeout = TimeSpan.FromSeconds(2),
+            WriteTimeout = TimeSpan.FromSeconds(2),
+            ReadyPoll = TimeSpan.FromMilliseconds(50),
+            SettleTime = settle ?? TimeSpan.FromMilliseconds(50),
+        };
+
+    private static async Task StopAsync(Mem0Service service)
+    {
+        using var deadline = new CancellationTokenSource(_patience);
+        await service.StopAsync(deadline.Token);
+    }
+
+    private static async Task Until(Func<bool> reached)
+    {
+        var watch = Stopwatch.StartNew();
+        while (!reached())
+        {
+            Assert.True(watch.Elapsed < _patience, "Not reached in time.");
+            await Task.Delay(20, Ct);
+        }
+    }
+
     private void WithChat(bool quietly = true)
     {
         if (quietly)
@@ -783,6 +1265,8 @@ public sealed class Mem0ServiceTests : IAsyncDisposable
     private sealed class GatedLauncher(Task gate, IMemoryKitLauncher inner) : IMemoryKitLauncher
     {
         public TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public string? StoreDirectory => inner.StoreDirectory;
 
         public async Task<IMcpTransport> LaunchAsync(MemoryKitLaunchOptions options, CancellationToken cancellationToken)
         {

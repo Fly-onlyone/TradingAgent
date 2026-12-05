@@ -56,6 +56,9 @@ internal sealed class FeedingFakeProvider(IMemoryProviderLedger ledger, string n
     /// <summary>When it answers true for an item, sending that item fails.</summary>
     public Func<KnowledgeItem, bool> Fails { get; set; } = _ => false;
 
+    /// <summary>When it answers true for an item id, removing that item fails.</summary>
+    public Func<string, bool> RemoveFails { get; set; } = _ => false;
+
     /// <summary>What the provider holds now, by its own ids.</summary>
     public IReadOnlyCollection<KnowledgeItem> Held
     {
@@ -121,6 +124,11 @@ internal sealed class FeedingFakeProvider(IMemoryProviderLedger ledger, string n
                 throw new InvalidOperationException("Not ready.");
             }
 
+            if (RemoveFails(itemId))
+            {
+                throw new InvalidOperationException("It failed.");
+            }
+
             foreach (var id in ids)
             {
                 Removed.Add(id);
@@ -157,6 +165,55 @@ internal sealed class FeedingFakeProvider(IMemoryProviderLedger ledger, string n
     public Task<bool> UpdateFactAsync(string id, string text, CancellationToken cancellationToken) => Task.FromResult(false);
 
     public Task<bool> DeleteFactAsync(string id, CancellationToken cancellationToken) => Task.FromResult(false);
+
+    /// <summary>Every provider id dropped as a stray, in order.</summary>
+    public List<string> Dropped { get; } = [];
+
+    /// <summary>How often the copies of a kind were listed.</summary>
+    public int HeldCalls { get; private set; }
+
+    /// <summary>When true, listing the copies fails.</summary>
+    public bool HeldFails { get; set; }
+
+    /// <summary>Stores a copy the ledger never hears of: what a call the app gave up on leaves behind.</summary>
+    public string Plant(KnowledgeItem item)
+    {
+        lock (_sync)
+        {
+            var id = string.Create(CultureInfo.InvariantCulture, $"p-{++_next}");
+            _store[id] = item;
+            return id;
+        }
+    }
+
+    public Task<IReadOnlyList<HeldCopy>> HeldAsync(string kind, CancellationToken cancellationToken)
+    {
+        lock (_sync)
+        {
+            HeldCalls++;
+            if (HeldFails)
+            {
+                throw new InvalidOperationException("It failed.");
+            }
+
+            return Task.FromResult<IReadOnlyList<HeldCopy>>([.. _store.Where(pair => pair.Value.Kind == kind).Select(pair => new HeldCopy(pair.Key, pair.Value.Id))]);
+        }
+    }
+
+    public Task DropAsync(IReadOnlyList<string> providerIds, CancellationToken cancellationToken)
+    {
+        lock (_sync)
+        {
+            foreach (var id in providerIds)
+            {
+                Calls.Add($"drop {id}");
+                Dropped.Add(id);
+                _store.Remove(id);
+            }
+        }
+
+        return Task.CompletedTask;
+    }
 
     /// <summary>How often everything of a kind, facts included, was wiped. The feeder never does.</summary>
     public int WipeCalls { get; private set; }
@@ -324,6 +381,7 @@ public sealed class ProviderFeederTests : IDisposable
         Assert.Contains(_log.Lines, line => line.Message.Contains(nameof(InvalidOperationException), StringComparison.Ordinal));
 
         _provider.Fails = _ => false;
+        _harness.Clock.Now += ProviderFeeder.RetryPauses[0];
         var retried = await _feeder.RunOnceAsync(Ct);
 
         Assert.Equal(new KindProgress(KnowledgeKinds.TradeLesson, 2, 0, 0), retried.Kinds[1]);
@@ -555,6 +613,126 @@ public sealed class ProviderFeederTests : IDisposable
         Assert.NotEqual(hash, ProviderFeeder.Hash("text", "user", trusted: false));
         Assert.Equal(hash, ProviderFeeder.Hash("text", "user", trusted: true));
         Assert.Equal(ProviderFeeder.MaxTextCharacters, ProviderFeeder.Cut(new string('a', ProviderFeeder.MaxTextCharacters + 5)).Length);
+    }
+
+    /// <summary>A text longer than the embedding model reads would fail at the model server at every pass.</summary>
+    [Fact]
+    public async Task The_text_sent_is_cut_to_the_length_the_apps_own_embedder_sends()
+    {
+        Lesson("l00000000000000000000001", new string('x', 7000));
+
+        await _feeder.RunOnceAsync(Ct);
+
+        Assert.Equal(TradingAgent.Agent.Knowledge.OpenAiCompatibleEmbedder.MaxTextLength, ProviderFeeder.MaxTextCharacters);
+        Assert.Equal(6000, Assert.Single(_provider.Fed).Text.Length);
+    }
+
+    [Fact]
+    public async Task Every_removal_goes_before_any_addition_and_failures_do_not_end_the_removals()
+    {
+        News(4);
+        await _feeder.RunOnceAsync(Ct);
+        _provider.Calls.Clear();
+        var paths = new AppPaths(Path.Combine(Path.GetTempPath(), "trading-agent-tests", Guid.NewGuid().ToString("N")), isDevelopmentBuild: false);
+        new AdminStore(_harness.Database, paths, _harness.Clock, _harness.Settings).Delete("news");
+        // Of the kinds fed before news; every sending fails, like a model server that is down.
+        _harness.Memories.Add("preference", "The user never uses more than 2x leverage.", MemoryOrigin.User);
+        _harness.Memories.Add("preference", "The user trades only in the morning.", MemoryOrigin.User);
+        Lesson("l00000000000000000000001", "Entered before the retest.");
+        Lesson("l00000000000000000000002", "Took profit too early.");
+        _provider.Fails = _ => true;
+        // The store refuses the first three removals; the fourth still goes.
+        _provider.RemoveFails = id => id != NewsId(1);
+
+        var progress = await _feeder.RunOnceAsync(Ct);
+
+        Assert.Equal(
+            [.. Enumerable.Range(1, 4).Reverse().Select(number => $"remove {KnowledgeKinds.News}/{NewsId(number)}")],
+            _provider.Calls.Take(4).Order(StringComparer.Ordinal).Reverse());
+        Assert.All(_provider.Calls.Skip(4), call => Assert.StartsWith("feed ", call, StringComparison.Ordinal));
+        // Three sendings failed in a row: the rest of the additions wait.
+        Assert.Equal(ProviderFeeder.MostFailuresInARow, _provider.Calls.Count - 4);
+        Assert.Equal(new KindProgress(KnowledgeKinds.News, 0, 0, 3), progress.Kinds[^1]);
+        Assert.Equal(3, _ledger.List(Kit, KnowledgeKinds.News).Count);
+    }
+
+    [Fact]
+    public async Task An_item_that_fails_waits_a_growing_pause_of_its_own_and_shows_as_failed()
+    {
+        Lesson("l00000000000000000000001", "Entered before the retest.");
+        Lesson("l00000000000000000000002", "Took profit too early.");
+        _provider.Fails = item => item.Id == "l00000000000000000000001";
+        int Tries() => _provider.Calls.Count(call => call == $"feed {KnowledgeKinds.TradeLesson}/l00000000000000000000001");
+
+        await _feeder.RunOnceAsync(Ct);
+        var waiting = await _feeder.RunOnceAsync(Ct);
+
+        Assert.Equal(1, Tries());
+        Assert.Equal(new KindProgress(KnowledgeKinds.TradeLesson, 1, 0, 1), waiting.Kinds[1]);
+
+        _harness.Clock.Now += ProviderFeeder.RetryPauses[0];
+        await _feeder.RunOnceAsync(Ct);
+        Assert.Equal(2, Tries());
+
+        // The second failure waits five minutes, not one.
+        _harness.Clock.Now += ProviderFeeder.RetryPauses[0];
+        await _feeder.RunOnceAsync(Ct);
+        Assert.Equal(2, Tries());
+        _harness.Clock.Now += ProviderFeeder.RetryPauses[1] - ProviderFeeder.RetryPauses[0];
+        await _feeder.RunOnceAsync(Ct);
+        Assert.Equal(3, Tries());
+        Assert.Equal(TimeSpan.FromHours(1), ProviderFeeder.RetryPauses[^1]);
+    }
+
+    [Fact]
+    public async Task Copies_no_ledger_row_knows_are_removed_once_after_each_time_the_provider_became_ready()
+    {
+        var memory = _harness.Memories.Add("preference", "The user never uses more than 2x leverage.", MemoryOrigin.User);
+        // Left by a call the app gave up on: a second copy of a memory it holds, and one of a memory since deleted.
+        var twin = _provider.Plant(new KnowledgeItem(KnowledgeKinds.Memory, memory.Id, "The user never uses more than 5x leverage.", Trusted: true));
+        var orphan = _provider.Plant(new KnowledgeItem(KnowledgeKinds.Memory, "m-deleted", "The user once used 10x leverage.", Trusted: true));
+        var news = _provider.Plant(new KnowledgeItem(KnowledgeKinds.News, NewsId(9), "Old news.", Trusted: false));
+
+        await _feeder.RunOnceAsync(Ct);
+
+        Assert.Equal([twin, orphan, news], _provider.Dropped.Order(StringComparer.Ordinal));
+        var held = Assert.Single(_provider.Held);
+        Assert.Equal(("preference\nThe user never uses more than 2x leverage.", memory.Id), (held.Text, held.Id));
+
+        // Once per time it became ready, not at every pass.
+        var listed = _provider.HeldCalls;
+        await _feeder.RunOnceAsync(Ct);
+        Assert.Equal(listed, _provider.HeldCalls);
+
+        await _feeder.StartAsync(Ct);
+        try
+        {
+            _provider.Status = ProviderStatus.Failed;
+            var stray = _provider.Plant(new KnowledgeItem(KnowledgeKinds.TradeLesson, "l-gone", "A lesson.", Trusted: true));
+            _provider.Status = ProviderStatus.Ready;
+            await WaitFor(() => _provider.Dropped.Contains(stray));
+        }
+        finally
+        {
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            await _feeder.StopAsync(deadline.Token);
+        }
+    }
+
+    [Fact]
+    public async Task A_sweep_that_fails_is_tried_again_at_the_next_pass_and_the_pass_goes_on()
+    {
+        _harness.Memories.Add("preference", "The user never uses more than 2x leverage.", MemoryOrigin.User);
+        _provider.HeldFails = true;
+
+        var progress = await _feeder.RunOnceAsync(Ct);
+
+        Assert.Equal(1, progress.Kinds[0].Mirrored);
+        Assert.Contains(_log.Lines, line => line.Message.Contains("could not be compared", StringComparison.Ordinal));
+        _provider.HeldFails = false;
+        var orphan = _provider.Plant(new KnowledgeItem(KnowledgeKinds.Memory, "m-deleted", "The user once used 10x leverage.", Trusted: true));
+        await _feeder.RunOnceAsync(Ct);
+        Assert.Equal([orphan], _provider.Dropped);
     }
 
     private static string NewsId(int number) => string.Create(CultureInfo.InvariantCulture, $"n{number:D23}");

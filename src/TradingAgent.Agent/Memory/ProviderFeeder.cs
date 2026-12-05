@@ -12,7 +12,10 @@ namespace TradingAgent.Agent.Memory;
 /// <param name="Kind">One of <see cref="KnowledgeKinds"/>.</param>
 /// <param name="Mirrored">Items the provider holds as the app holds them.</param>
 /// <param name="ToDo">Items still to send, and removals still to make.</param>
-/// <param name="Failed">Items whose sending or removal failed in the last pass. They are tried again.</param>
+/// <param name="Failed">
+/// Items whose sending or removal failed, in the last pass or before and still in their pause. They are
+/// tried again when the pause is over.
+/// </param>
 public sealed record KindProgress(string Kind, int Mirrored, int ToDo, int Failed);
 
 /// <summary>How far the mirror is, for the pages.</summary>
@@ -42,11 +45,23 @@ public sealed record FeedProgress(IReadOnlyList<KindProgress> Kinds, DateTimeOff
 /// always, news never. An item sent as not trusted is never recalled unasked.
 /// </para>
 /// <para>
+/// <b>Removals first, and always.</b> Every removal of a pass, of every kind, is made before the first
+/// addition, and failures do not end them: a deleted memory must not be recalled a moment longer, and a
+/// removal costs no embedding.
+/// </para>
+/// <para>
 /// <b>Bounded work.</b> Only the newest <see cref="NewsCap"/> articles are mirrored: the provider's search
 /// reads every item it holds, one by one. A pass sends at most <see cref="AdditionsPerPass"/> items,
 /// newest first, each one embedding call on the user's model server; the next pass, after
-/// <see cref="ContinueAfter"/>, goes on. A pass also stops after <see cref="MostFailuresInARow"/>
-/// failures in a row, which is a model server that is down, not a bad item.
+/// <see cref="ContinueAfter"/>, goes on. The additions of a pass also end after
+/// <see cref="MostFailuresInARow"/> failures in a row, which is a model server that is down, not a bad
+/// item. An item that failed waits a growing pause of its own (<see cref="RetryPauses"/>) before it is
+/// tried again, so that one item the provider always refuses does not cost a call at every pass.
+/// </para>
+/// <para>
+/// <b>Strays.</b> Once after each time the provider became ready, the copies it holds are compared with
+/// the ledger, and a copy no row knows is removed: one stored when the app stopped before it noted the
+/// copy's id, or by a call the app gave up waiting for.
 /// </para>
 /// <para>
 /// Nothing here logs the text of an item: kinds, counts and the type of a failure only.
@@ -72,8 +87,16 @@ public sealed partial class ProviderFeeder : IBackgroundService, IMemoryMirror, 
     /// <summary>Failures in a row after which a pass ends. Each may have waited for the provider's whole timeout.</summary>
     public const int MostFailuresInARow = 3;
 
-    /// <summary>The longest text sent for one item: the memory kit's limit for one argument.</summary>
-    public const int MaxTextCharacters = 8000;
+    /// <summary>The longest text sent for one item: the length the app's own embedder sends.</summary>
+    /// <remarks>
+    /// An embedding model reads a few thousand tokens at most. A longer text would fail at the model server
+    /// every time, and the item would never be mirrored.
+    /// </remarks>
+    public const int MaxTextCharacters = OpenAiCompatibleEmbedder.MaxTextLength;
+
+    /// <summary>The pauses an item waits after its first, second, third and later failures in a row.</summary>
+    public static readonly IReadOnlyList<TimeSpan> RetryPauses =
+        [TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(5), TimeSpan.FromMinutes(30), TimeSpan.FromHours(1)];
 
     /// <summary>How long the feeder waits between passes when nothing wakes it. A net for a change nobody announced.</summary>
     public static readonly TimeSpan Interval = TimeSpan.FromMinutes(10);
@@ -103,10 +126,18 @@ public sealed partial class ProviderFeeder : IBackgroundService, IMemoryMirror, 
     private readonly SemaphoreSlim _pass = new(1, 1);
     private CancellationTokenSource? _stop;
     private Task? _loop;
+    /// <summary>The items that failed, and when each may be tried again. Read and written by a pass only, under <see cref="_pass"/>.</summary>
+    private readonly Dictionary<(string Kind, string Id), Retry> _retries = [];
     private FeedProgress _progress = FeedProgress.None;
     private int _renewAsked;
     private bool _renewing;
     private volatile bool _moreToDo;
+
+    /// <summary>True once the provider's copies were compared with the ledger since it last became ready.</summary>
+    private volatile bool _swept;
+
+    /// <summary>When the first item in a pause may be tried again, in UTC ticks; 0 when none waits.</summary>
+    private long _nextRetry;
 
     /// <param name="provider">The outside provider; null when none is registered, and then nothing runs.</param>
     /// <param name="feeding">Says when the provider's store was made new; null for a provider that never says.</param>
@@ -263,16 +294,42 @@ public sealed partial class ProviderFeeder : IBackgroundService, IMemoryMirror, 
                 LogRenewing(_logger, name);
             }
 
-            var pass = new Pass(provider, name);
-            var kinds = new List<KindProgress>();
-            foreach (var kind in _order)
+            var pass = new Pass(provider, name, _time.GetUtcNow());
+            if (!_swept && _feeding is not null)
             {
-                kinds.Add(await MirrorAsync(pass, kind, cancellationToken).ConfigureAwait(false));
+                await SweepStraysAsync(pass, _feeding, cancellationToken).ConfigureAwait(false);
             }
 
+            var plans = _order.Select(PlanOf).ToList();
+            // Every removal before any addition: what is gone must go even when the additions fail.
+            foreach (var plan in plans)
+            {
+                await RemoveGoneAsync(pass, plan, cancellationToken).ConfigureAwait(false);
+            }
+
+            foreach (var plan in plans)
+            {
+                await AddChangedAsync(pass, plan, cancellationToken).ConfigureAwait(false);
+            }
+
+            if (!pass.Ended)
+            {
+                // An item that is gone from the app and from the ledger waits for nothing any more.
+                var live = plans
+                    .SelectMany(plan => plan.Items.Select(item => (plan.Kind.Name, item.Id)).Concat(plan.Rows.Keys.Select(id => (plan.Kind.Name, id))))
+                    .ToHashSet();
+                foreach (var key in _retries.Keys.Where(key => !live.Contains(key)).ToList())
+                {
+                    _retries.Remove(key);
+                }
+            }
+
+            var kinds = plans.Select(plan => new KindProgress(plan.Kind.Name, plan.Mirrored, plan.ToDo, plan.Failed)).ToList();
             var toDo = kinds.Sum(kind => kind.ToDo);
             var failed = kinds.Sum(kind => kind.Failed);
-            _moreToDo = !pass.Ended && (toDo > 0 || failed > 0);
+            Volatile.Write(ref _nextRetry, _retries.Count == 0 ? 0 : _retries.Values.Min(retry => retry.NotBefore).UtcTicks);
+            // Items in their pause do not make the next pass come sooner; the loop wakes when a pause ends.
+            _moreToDo = !pass.Ended && toDo > 0;
             if (pass.Ended)
             {
                 // The provider went away during the pass. What was done stands; the rest waits for it.
@@ -285,7 +342,7 @@ public sealed partial class ProviderFeeder : IBackgroundService, IMemoryMirror, 
                 _feeding?.FeedingDone();
             }
 
-            if (pass.Added + pass.Removed + failed > 0)
+            if (pass.Added + pass.Removed + pass.Failures > 0)
             {
                 LogPass(_logger, name, pass.Added, pass.Removed, failed, toDo);
             }
@@ -326,63 +383,87 @@ public sealed partial class ProviderFeeder : IBackgroundService, IMemoryMirror, 
         }
     }
 
-    /// <summary>Brings one kind of the provider in line with the app's table.</summary>
-    private async Task<KindProgress> MirrorAsync(Pass pass, KnowledgeKind kind, CancellationToken cancellationToken)
+    /// <summary>What the app holds of one kind and what the ledger says the provider holds of it.</summary>
+    private Plan PlanOf(KnowledgeKind kind)
     {
         // Mirror off: the app wants nothing in the provider, so every row of the ledger is a removal and
         // nothing is added. Only the facts the provider extracted from chats are left in it.
         var items = _settings.GetValue(SettingKeys.MemoryProviderMirror)
             ? _index.InUse(kind, kind.Name == KnowledgeKinds.News ? NewsCap : -1)
             : [];
-        var rows = _ledger.List(pass.Name, kind.Name).ToDictionary(row => row.ItemId, StringComparer.Ordinal);
-        var wanted = new HashSet<string>(items.Select(item => item.Id), StringComparer.Ordinal);
-        int mirrored = 0, toDo = 0, failed = 0;
+        return new Plan(kind, items, _ledger.List(_provider!.Name, kind.Name).ToDictionary(row => row.ItemId, StringComparer.Ordinal));
+    }
 
-        // What is gone first: it costs no embedding, and a deleted memory must not be recalled a moment longer.
-        foreach (var row in rows.Values.Where(row => !wanted.Contains(row.ItemId)))
+    /// <summary>Removes from the provider what the app no longer holds, or no longer mirrors.</summary>
+    /// <remarks>Failures do not end the removals; only a provider that is not ready any more does.</remarks>
+    private async Task RemoveGoneAsync(Pass pass, Plan plan, CancellationToken cancellationToken)
+    {
+        var wanted = new HashSet<string>(plan.Items.Select(item => item.Id), StringComparer.Ordinal);
+        foreach (var row in plan.Rows.Values.Where(row => !wanted.Contains(row.ItemId)))
         {
-            if (pass.Ended || pass.Tired)
+            if (pass.Ended)
             {
-                toDo++;
+                plan.ToDo++;
                 continue;
             }
 
-            if (await TryAsync(pass, kind, () => pass.Provider.RemoveAsync(kind.Name, row.ItemId, cancellationToken), cancellationToken).ConfigureAwait(false))
+            if (Waits(pass, plan.Kind, row.ItemId))
+            {
+                plan.Failed++;
+                continue;
+            }
+
+            var removed = await TryAsync(pass, plan.Kind, row.ItemId, addition: false, () => pass.Provider.RemoveAsync(plan.Kind.Name, row.ItemId, cancellationToken), cancellationToken)
+                .ConfigureAwait(false);
+            if (removed)
             {
                 pass.Removed++;
             }
-            else if (!pass.Ended)
+            else if (pass.Ended)
             {
-                failed++;
+                plan.ToDo++;
             }
             else
             {
-                toDo++;
+                plan.Failed++;
             }
         }
+    }
 
+    /// <summary>Sends what is new or changed, newest first, while the pass may still add.</summary>
+    private async Task AddChangedAsync(Pass pass, Plan plan, CancellationToken cancellationToken)
+    {
+        var kind = plan.Kind;
         // Newest first: InUse reads them in that order.
-        foreach (var item in items)
+        foreach (var item in plan.Items)
         {
             var text = Cut(item.Text);
             var trusted = KnowledgeTrust.IsTrusted(kind.Name, item.Origin);
             var hash = Hash(text, item.Origin, trusted);
-            rows.TryGetValue(item.Id, out var row);
+            plan.Rows.TryGetValue(item.Id, out var row);
             if (row is not null && row.Hash == hash)
             {
-                mirrored++;
+                plan.Mirrored++;
+                continue;
+            }
+
+            if (Waits(pass, kind, item.Id))
+            {
+                plan.Failed++;
                 continue;
             }
 
             if (pass.Ended || pass.Tired || pass.Added >= AdditionsPerPass)
             {
-                toDo++;
+                plan.ToDo++;
                 continue;
             }
 
             var sent = await TryAsync(
                 pass,
                 kind,
+                item.Id,
+                addition: true,
                 async () =>
                 {
                     if (row is not null)
@@ -399,34 +480,87 @@ public sealed partial class ProviderFeeder : IBackgroundService, IMemoryMirror, 
             if (sent)
             {
                 pass.Added++;
-                mirrored++;
+                plan.Mirrored++;
             }
-            else if (!pass.Ended)
+            else if (pass.Ended)
             {
-                failed++;
+                plan.ToDo++;
             }
             else
             {
-                toDo++;
+                plan.Failed++;
             }
         }
-
-        return new KindProgress(kind.Name, mirrored, toDo, failed);
     }
 
     /// <summary>
-    /// Runs one call of the provider. False when it failed; then <see cref="Pass.Ended"/> says whether the
-    /// provider went away, and <see cref="Pass.Tired"/> whether too many failed in a row.
+    /// Removes the copies the provider holds that no ledger row knows, of every kind. Done once after each
+    /// time the provider became ready; a failure leaves it for the next pass.
     /// </summary>
-    private async Task<bool> TryAsync(Pass pass, KnowledgeKind kind, Func<Task> call, CancellationToken cancellationToken)
+    /// <remarks>
+    /// Such a copy was stored when the app stopped before it noted the copy's id, or by a call the app gave
+    /// up waiting for while the provider went on. Nothing would ever remove it, and it could hold the text
+    /// of an item since edited or deleted. A pass makes every call of the feeder, one at a time, so no
+    /// copy can be in the middle of being noted while this compares.
+    /// </remarks>
+    private async Task SweepStraysAsync(Pass pass, IProviderFeeding feeding, CancellationToken cancellationToken)
+    {
+        var removed = 0;
+        try
+        {
+            foreach (var kind in _order)
+            {
+                var known = _ledger.List(pass.Name, kind.Name).SelectMany(row => row.ProviderIds).ToHashSet(StringComparer.Ordinal);
+                var strays = (await feeding.HeldAsync(kind.Name, cancellationToken).ConfigureAwait(false))
+                    .Where(copy => !known.Contains(copy.ProviderId))
+                    .Select(copy => copy.ProviderId)
+                    .ToList();
+                if (strays.Count > 0)
+                {
+                    await feeding.DropAsync(strays, cancellationToken).ConfigureAwait(false);
+                    removed += strays.Count;
+                }
+            }
+
+            _swept = true;
+        }
+#pragma warning disable CA1031 // The sweep is tried again at the next pass; the pass goes on.
+        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+#pragma warning restore CA1031
+        {
+            // The type only: the message of a provider's exception may repeat an item's text.
+            LogSweepFailed(_logger, pass.Name, ex.GetType().Name);
+        }
+
+        if (removed > 0)
+        {
+            LogStraysRemoved(_logger, pass.Name, removed);
+        }
+    }
+
+    /// <summary>True while the item is in the pause after its last failure.</summary>
+    private bool Waits(Pass pass, KnowledgeKind kind, string itemId) =>
+        _retries.TryGetValue((kind.Name, itemId), out var retry) && retry.NotBefore > pass.Started;
+
+    /// <summary>
+    /// Runs one call of the provider for one item. False when it failed; then <see cref="Pass.Ended"/> says
+    /// whether the provider went away, and the item waits its pause before it is tried again.
+    /// </summary>
+    /// <param name="addition">True for a sending: its failures in a row end the pass's additions (<see cref="Pass.Tired"/>).</param>
+    private async Task<bool> TryAsync(Pass pass, KnowledgeKind kind, string itemId, bool addition, Func<Task> call, CancellationToken cancellationToken)
     {
         try
         {
             await call().ConfigureAwait(false);
-            pass.FailuresInARow = 0;
+            _retries.Remove((kind.Name, itemId));
+            if (addition)
+            {
+                pass.FailuresInARow = 0;
+            }
+
             return true;
         }
-#pragma warning disable CA1031 // One item that fails is tried again next pass; the others go on.
+#pragma warning disable CA1031 // One item that fails is tried again after its pause; the others go on.
         catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
 #pragma warning restore CA1031
         {
@@ -437,11 +571,36 @@ public sealed partial class ProviderFeeder : IBackgroundService, IMemoryMirror, 
                 return false;
             }
 
-            pass.FailuresInARow++;
+            pass.Failures++;
+            if (addition)
+            {
+                pass.FailuresInARow++;
+            }
+
+            var failures = _retries.TryGetValue((kind.Name, itemId), out var before) ? before.Failures + 1 : 1;
+            _retries[(kind.Name, itemId)] = new Retry(failures, pass.Started + RetryPauses[Math.Min(failures, RetryPauses.Count) - 1]);
             // The type only: the message of a provider's exception may repeat the item's text.
             LogItemFailed(_logger, pass.Name, kind.Name, ex.GetType().Name);
             return false;
         }
+    }
+
+    /// <summary>How long the loop waits for the next pass when nothing wakes it.</summary>
+    private TimeSpan NextWait()
+    {
+        if (_moreToDo)
+        {
+            return ContinueAfter;
+        }
+
+        var next = Volatile.Read(ref _nextRetry);
+        if (next == 0)
+        {
+            return Interval;
+        }
+
+        var untilRetry = new DateTimeOffset(next, TimeSpan.Zero) - _time.GetUtcNow();
+        return untilRetry <= TimeSpan.Zero ? ContinueAfter : untilRetry < Interval ? untilRetry : Interval;
     }
 
     private void OnFeedingNeeded(object? sender, EventArgs e)
@@ -455,6 +614,11 @@ public sealed partial class ProviderFeeder : IBackgroundService, IMemoryMirror, 
         if (_provider is { } provider && IsReady(provider))
         {
             Wake();
+        }
+        else
+        {
+            // A provider that comes back may hold copies from calls cut off while it went away.
+            _swept = false;
         }
     }
 
@@ -475,7 +639,7 @@ public sealed partial class ProviderFeeder : IBackgroundService, IMemoryMirror, 
             while (!cancellationToken.IsCancellationRequested)
             {
                 // Whichever comes first: something was saved, the provider became ready, or the wait is over.
-                await _wake.WaitAsync(_moreToDo ? ContinueAfter : Interval, cancellationToken).ConfigureAwait(false);
+                await _wake.WaitAsync(NextWait(), cancellationToken).ConfigureAwait(false);
                 try
                 {
                     await RunOnceAsync(cancellationToken).ConfigureAwait(false);
@@ -507,23 +671,55 @@ public sealed partial class ProviderFeeder : IBackgroundService, IMemoryMirror, 
     [LoggerMessage(Level = LogLevel.Warning, Message = "A feeding pass failed ({Failure}). The next pass tries again.")]
     private static partial void LogPassFailed(ILogger logger, string failure);
 
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Memory provider {Provider} could not be compared with the ledger ({Failure}). The next pass tries again.")]
+    private static partial void LogSweepFailed(ILogger logger, string provider, string failure);
+
+    [LoggerMessage(Level = LogLevel.Information, Message = "Memory provider {Provider} held {Count} copies no ledger row knew; they were removed.")]
+    private static partial void LogStraysRemoved(ILogger logger, string provider, int count);
+
+    /// <summary>One item's failures in a row, and when it may be tried again.</summary>
+    private sealed record Retry(int Failures, DateTimeOffset NotBefore);
+
+    /// <summary>One kind in one pass: what the app holds, what the ledger says, and the counts so far.</summary>
+    private sealed class Plan(KnowledgeKind kind, IReadOnlyList<IndexedItem> items, Dictionary<string, LedgerEntry> rows)
+    {
+        public KnowledgeKind Kind { get; } = kind;
+
+        public IReadOnlyList<IndexedItem> Items { get; } = items;
+
+        public Dictionary<string, LedgerEntry> Rows { get; } = rows;
+
+        public int Mirrored { get; set; }
+
+        public int ToDo { get; set; }
+
+        public int Failed { get; set; }
+    }
+
     /// <summary>What one pass did so far, and whether it must stop.</summary>
-    private sealed class Pass(IMemoryProvider provider, string name)
+    private sealed class Pass(IMemoryProvider provider, string name, DateTimeOffset started)
     {
         public IMemoryProvider Provider { get; } = provider;
 
         public string Name { get; } = name;
 
+        /// <summary>When the pass began: the pauses of failed items are measured from it.</summary>
+        public DateTimeOffset Started { get; } = started;
+
         public int Added { get; set; }
 
         public int Removed { get; set; }
 
+        /// <summary>Calls that failed in this pass, additions and removals.</summary>
+        public int Failures { get; set; }
+
+        /// <summary>Additions that failed in a row.</summary>
         public int FailuresInARow { get; set; }
 
         /// <summary>True once the provider stopped being ready.</summary>
         public bool Ended { get; set; }
 
-        /// <summary>True after <see cref="MostFailuresInARow"/> failures in a row.</summary>
+        /// <summary>True after <see cref="MostFailuresInARow"/> additions failed in a row: the rest of the additions wait.</summary>
         public bool Tired => FailuresInARow >= MostFailuresInARow;
     }
 }

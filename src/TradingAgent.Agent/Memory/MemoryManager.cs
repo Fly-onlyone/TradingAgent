@@ -62,8 +62,11 @@ public sealed partial class MemoryManager
     /// </remarks>
     public static readonly TimeSpan DefaultSearchBudget = TimeSpan.FromSeconds(2);
 
-    /// <summary>How long a provider may take to learn from a turn, in the background.</summary>
-    private static readonly TimeSpan _syncTimeout = TimeSpan.FromMinutes(2);
+    /// <summary>
+    /// How long a provider may take to learn from a turn, in the background, unless it says its own
+    /// limit (<see cref="ITurnSyncLimit"/>).
+    /// </summary>
+    public static readonly TimeSpan DefaultSyncTimeout = TimeSpan.FromMinutes(2);
 
     private readonly IMemoryProvider _builtIn;
     private readonly ILogger<MemoryManager> _logger;
@@ -444,8 +447,19 @@ public sealed partial class MemoryManager
             var name = NameOf(provider);
             try
             {
-                using var limit = new CancellationTokenSource(_syncTimeout);
-                await provider.SyncTurnAsync(turn, limit.Token).WaitAsync(_syncTimeout, CancellationToken.None).ConfigureAwait(false);
+                var wait = SyncLimitOf(provider);
+                // No timer of its own: the token is cancelled below, the moment the wait ends. With a timer
+                // of the same length the two raced, and a token disposed before its timer fired never told
+                // a provider still at work that nobody waits for it.
+                using var limit = new CancellationTokenSource();
+                try
+                {
+                    await provider.SyncTurnAsync(turn, limit.Token).WaitAsync(wait, CancellationToken.None).ConfigureAwait(false);
+                }
+                finally
+                {
+                    await limit.CancelAsync().ConfigureAwait(false);
+                }
             }
 #pragma warning disable CA1031 // Nobody waits for this work; a failure is logged and ends here.
             catch (Exception ex)
@@ -455,6 +469,17 @@ public sealed partial class MemoryManager
             }
         }
     }
+
+    /// <summary>
+    /// How long a turn's sync of <paramref name="provider"/> is waited for: its own limit, or
+    /// <see cref="DefaultSyncTimeout"/> for a provider that says none.
+    /// </summary>
+    /// <remarks>
+    /// A sync given up while the provider still works leaves its work half done: the memory kit would
+    /// store facts the app never checked. So a provider that needs longer is waited for as long.
+    /// </remarks>
+    internal static TimeSpan SyncLimitOf(IMemoryProvider provider) =>
+        provider is ITurnSyncLimit { TurnSyncLimit: var own } && own > TimeSpan.Zero ? own : DefaultSyncTimeout;
 
     /// <summary>The provider's name for a log line; a fixed word when the provider cannot say it.</summary>
     /// <remarks>A faulty provider must not be able to break the code that reports its fault.</remarks>

@@ -36,9 +36,18 @@ SQLite to check the file (`PRAGMA integrity_check`) and to compact it (`VACUUM`)
   file: `AdminStore.ApplyPendingRestore`, called first in `ShellApp.BuildServices`. A zip is checked
   in full when the restore is asked for and again at the start: only the database and the service's
   four files are taken, each once, with no path that leaves the folder. The database and the service's
-  folder are replaced together, and what is replaced is kept as `trading-agent.db.before-restore` and
-  `memory-kit.before-restore`. If the service's folder cannot be moved aside (a kit that still runs),
-  nothing is restored.
+  folder are replaced together, everything or nothing, and what is replaced is kept as
+  `trading-agent.db.before-restore` (with its `-wal` and `-shm`) and `memory-kit.before-restore`. If the
+  service's folder cannot be moved aside (a kit that still runs), nothing is restored; if a later step
+  fails (a full disk, a file a scanner holds), the steps before it are undone, so the ledger and the
+  service's store never come from two different moments (`AdminStore.PutInPlace`). The service's folder
+  the restore had placed is renamed aside to `.restore-failed` on the way back, not deleted, so a file
+  that cannot be deleted does not keep the old folder out. When the way back still cannot be completed,
+  the exception says so in a fixed sentence (`AdminStore.RestoreNotUndone`); `ApplyPendingRestore`
+  catches it like any other failure and the app starts.
+- **Leftovers.** A backup or a restore that the app did not finish leaves a copy of the database and of
+  the service's store behind (`restore-staging`, `.restore-failed`, `backups\.*.staging`, `backups\*.partial`). They are
+  removed at the start, where a pending restore is applied, and before a new backup.
 - **A backup made before this version is a bare database** (`.db`). Restoring it brings back the
   database only; the service's folder is moved aside, so the service starts with a new store, forgets
   the ledger the old database brought and is fed again from the app's data. The facts it kept from
@@ -59,8 +68,10 @@ find a conversation the user deleted.
 **The local memory service.** What it holds of the deleted items is removed by its feeder at its next
 pass, which the page wakes: the feeder finds them by the ledger. Deleting all memories also removes the
 facts the service picked out of chats, since they are not rows of the app: the deletion sets
-`memory.provider_forget_facts`, and the service removes them as soon as it is ready and then clears the
-setting, also after a restart if it was off or down at that moment.
+`memory.provider_forget_facts` before it commits (a stop between the two forgets the facts and keeps the
+memories, the safe side). A ready service removes the facts and then clears the setting. A service that is
+switched off or not running has its `store` folder removed from the disk at once, so the deleted facts do
+not stay there or in a later backup; a new store is fed again when the service is next on.
 
 Restore and delete take two presses ([[App Pages]]).
 

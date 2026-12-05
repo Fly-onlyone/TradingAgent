@@ -121,36 +121,13 @@ public sealed class MergedSearch(KnowledgeSearch search, KnowledgeIndex index, M
     {
         var known = own.Select(item => (item.Kind, item.Id)).ToHashSet();
         var wanted = provided
-            .Where(item => asked.Contains(item.Kind, StringComparer.Ordinal) && !known.Contains((item.Kind, item.Id)) && !string.IsNullOrWhiteSpace(item.Text))
-            .ToList();
+            .Where(item => asked.Contains(item.Kind, StringComparer.Ordinal) && !known.Contains((item.Kind, item.Id)) && !string.IsNullOrWhiteSpace(item.Text));
 
-        var current = new Dictionary<(string Kind, string Id), FoundItem>();
-        foreach (var group in wanted.Where(item => item.Kind != KnowledgeKinds.Fact).GroupBy(item => item.Kind, StringComparer.Ordinal))
-        {
-            if (KnowledgeIndex.Find(group.Key) is not { } kind)
-            {
-                continue;
-            }
-
-            foreach (var hit in index.Load(kind, [.. group.Select(item => (item.Id, item.Score)).DistinctBy(item => item.Id)], inUseOnly: true))
-            {
-                current[(hit.Kind, hit.Id)] = new FoundItem(hit.Kind, hit.Id, hit.Title, hit.Body, hit.Origin, KnowledgeTrust.IsTrusted(hit.Kind, hit.Origin));
-            }
-        }
-
-        var results = new List<FoundItem>();
-        foreach (var item in wanted)
-        {
-            if (item.Kind == KnowledgeKinds.Fact)
-            {
-                results.Add(new FoundItem(KnowledgeKinds.Fact, item.Id, string.Empty, item.Text, ProviderOrigin, item.Trusted));
-            }
-            else if (current.TryGetValue((item.Kind, item.Id), out var found))
-            {
-                results.Add(found);
-            }
-        }
-
-        return results;
+        return
+        [
+            .. ProviderHits.Resolve(index, wanted).Select(hit => hit.Own is { } item
+                ? new FoundItem(item.Kind, item.Id, item.Title, item.Body, item.Origin, hit.Trusted)
+                : new FoundItem(KnowledgeKinds.Fact, hit.Hit.Id, string.Empty, hit.Hit.Text, ProviderOrigin, hit.Trusted)),
+        ];
     }
 }

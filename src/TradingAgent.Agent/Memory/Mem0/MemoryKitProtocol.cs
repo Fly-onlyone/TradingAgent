@@ -21,6 +21,9 @@ public sealed class MemoryKitException : Exception
     /// <summary>The embedding or the chat server did not answer, or refused.</summary>
     public const string ModelServer = "model_server";
 
+    /// <summary>Too many chat turns wait in the kit already; this one was skipped. Not a failure of the kit.</summary>
+    public const string Busy = "busy";
+
     /// <summary>The kit's database failed.</summary>
     public const string Store = "store";
 
@@ -65,6 +68,7 @@ public sealed class MemoryKitException : Exception
         NotReady => new(NotReady, "The memory service is not ready."),
         ModelServer => new(ModelServer, Mem0Service.ModelServerDown),
         Store => new(Store, "The memory service's store failed."),
+        Busy => new(Busy, "The memory service is busy with other chat turns."),
         // Only known codes are kept: the code is logged, and it came from another program.
         _ => new(Internal, "The memory service failed."),
     };

@@ -5,6 +5,10 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="TradingAgent.Data.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
     <!-- Read by MigrationRunner under the name "Migrations/<file>". -->
     <EmbeddedResource Include="Migrations\*.sql" LogicalName="Migrations/%(Filename)%(Extension)" />
   </ItemGroup>

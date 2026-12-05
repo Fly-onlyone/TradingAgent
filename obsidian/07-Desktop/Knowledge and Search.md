@@ -387,8 +387,10 @@ index. It is the contract the local memory service is written to ([[Memory Servi
   `MemoryGuard`, and only a trusted fact can be recalled unasked; the rest are found by search and
   marked. And, optionally, a copy of the five kinds above, fed by `ProviderFeeder`. Recall asks it for
   trusted items with the same least similarity as the built-in recall; `MergedSearch` interleaves facts
-  with the app's results and keeps the app's order. Automatic saving does not read chats while the
-  service extracts facts from them.
+  with the app's results and keeps the app's order. A hit that is a copy of the app's own item is read
+  again from the app's tables, in recall and in `MergedSearch` alike (`ProviderHits.Resolve`): its text
+  and trust are the app's, and a copy of an item gone or out of use is dropped. Automatic saving does
+  not read chats while the service extracts facts from them.
 - **The switch for the copy** (`memory.provider_mirror`, on by default; Knowledge page, card "Memory
   service"): off, the service holds only the facts. The app's own search already finds the copied
   items; measured with a local embedding model, the copy found nothing more and doubles the embedding

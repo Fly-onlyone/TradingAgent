@@ -46,6 +46,8 @@ internal sealed class FakeMemoryKit
         Tool("delete", arguments => Ok($$"""{"deleted":{{arguments.GetProperty("ids").GetArrayLength()}}}"""));
         Tool("trust", arguments => Ok($$"""{"trusted":{{arguments.GetProperty("ids").GetArrayLength()}}}"""));
         Tool("add_item", _ => Ok("""{"ids":["kit-1"]}"""));
+        Tool("ids", _ => Ok("""{"items":[]}"""));
+        Tool("rebuild", _ => Ok("""{"kept":0}"""));
     }
 
     public FakeMcpServer Server { get; } = new();
@@ -59,14 +61,17 @@ internal sealed class FakeMemoryKit
         }
     }
 
-    /// <summary>The names of every tool called, in order.</summary>
+    /// <summary>
+    /// The names of every tool called, in order, without <c>ids</c>: the service's sweep of unchecked facts
+    /// asks it on its own, at any moment after the kit is ready (<see cref="CallsOf"/> has those calls).
+    /// </summary>
     public IReadOnlyList<string> Tools
     {
         get
         {
             lock (_calls)
             {
-                return [.. _calls.Select(call => call.Tool)];
+                return [.. _calls.Select(call => call.Tool).Where(tool => tool != "ids")];
             }
         }
     }
@@ -114,6 +119,9 @@ internal sealed class FakeMemoryKitLauncher : IMemoryKitLauncher
     private readonly Queue<Func<IMcpTransport>> _next = new();
 
     public List<MemoryKitLaunchOptions> Launches { get; } = [];
+
+    /// <summary>The kit's store folder, as the real launcher names it; null for none.</summary>
+    public string? StoreDirectory { get; set; }
 
     public List<FakeMemoryKit> Kits { get; } = [];
 

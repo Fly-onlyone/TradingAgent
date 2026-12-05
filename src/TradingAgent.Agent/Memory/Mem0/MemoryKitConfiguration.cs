@@ -27,6 +27,24 @@ public static class MemoryKitConfiguration
     /// <summary>The longest model name the kit takes. It refuses a longer one and exits, so it is not started with one.</summary>
     public const int MaxModelName = 300;
 
+    /// <summary>
+    /// True for an Ollama cloud model: the name ends in <c>-cloud</c>, or its tag (after the last colon)
+    /// holds <c>cloud</c>, as in <c>gpt-oss:120b-cloud</c>.
+    /// </summary>
+    /// <remarks>
+    /// Ollama serves such a model on localhost, so the address check lets it through, but it runs the
+    /// model at another company: every memory and chat turn the kit sends would leave this computer.
+    /// The kit refuses the same names.
+    /// </remarks>
+    public static bool IsCloudModel(string model)
+    {
+        ArgumentNullException.ThrowIfNull(model);
+        var name = model.Trim();
+        var colon = name.LastIndexOf(':');
+        return name.EndsWith("-cloud", StringComparison.OrdinalIgnoreCase)
+            || (colon >= 0 && name.AsSpan(colon + 1).Contains("cloud", StringComparison.OrdinalIgnoreCase));
+    }
+
     /// <summary>The options, or null with <paramref name="reason"/> set to a sentence for the user.</summary>
     /// <remarks>Does not look at <c>memory.provider</c>: the caller decides whether the kit is wanted at all.</remarks>
     public static MemoryKitLaunchOptions? Read(ISettingsStore settings, out string? reason)
@@ -53,6 +71,12 @@ public static class MemoryKitConfiguration
         if (embedModel.Length > MaxModelName || chatModel.Length > MaxModelName)
         {
             reason = Mem0Service.ModelNameTooLong;
+            return null;
+        }
+
+        if (IsCloudModel(embedModel) || (chatModel.Length > 0 && IsCloudModel(chatModel)))
+        {
+            reason = Mem0Service.CloudModel;
             return null;
         }
 

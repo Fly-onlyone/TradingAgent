@@ -342,6 +342,7 @@ public sealed partial class ShellApp : Application
             provider.GetRequiredService<IMemoryKitLauncher>(),
             provider.GetRequiredService<ISettingsStore>(),
             provider.GetRequiredService<IMemoryProviderLedger>(),
+            provider.GetRequiredService<KnowledgeIndex>(),
             info,
             provider.GetRequiredService<TimeProvider>(),
             provider.GetRequiredService<ILogger<Mem0Service>>()));

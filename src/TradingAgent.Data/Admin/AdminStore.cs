@@ -83,6 +83,19 @@ public sealed class AdminStore(Database database, AppPaths paths, TimeProvider t
     /// <remarks>Far above any real database of this app; a zip that claims more is not one of its backups.</remarks>
     public const long MaxRestoreBytes = 8L * 1024 * 1024 * 1024;
 
+    /// <summary>The folder next to the data a restore unpacks a zip into.</summary>
+    public const string RestoreStagingFolder = "restore-staging";
+
+    /// <summary>Where a restore that failed puts the memory kit's folder it had placed, on its way back.</summary>
+    public const string RestoreFailedFolder = ".restore-failed";
+
+    /// <summary>
+    /// Why a restore that failed could not put everything back: the app would run on a database and a
+    /// memory kit store of two different moments.
+    /// </summary>
+    public const string RestoreNotUndone =
+        "The restore failed, and the database and the memory service's files from before it could not all be put back.";
+
     /// <summary>The longest wait for the memory service to stop for a backup.</summary>
     /// <remarks>
     /// It lets a call under way finish for three seconds (<c>MemoryKitLauncher.GracefulExit</c>), then
@@ -114,6 +127,15 @@ public sealed class AdminStore(Database database, AppPaths paths, TimeProvider t
 
     private static readonly byte[] _zipHeader = [0x50, 0x4B, 0x03, 0x04];
 
+    /// <summary>The files SQLite keeps beside a database: what is not yet written into it belongs to it.</summary>
+    private static readonly string[] _databaseCompanions = ["-wal", "-shm"];
+
+    /// <summary>Guards <see cref="_backingUp"/> and the making of a backup's staging folder.</summary>
+    private readonly Lock _stagingGate = new();
+
+    /// <summary>Backups under way in this instance; leftovers are removed only when none runs.</summary>
+    private int _backingUp;
+
     /// <summary>The backup that replaces the database at the next start; null when none is asked for.</summary>
     public string? PendingRestore =>
         File.Exists(paths.RestoreMarkerFile) && File.ReadAllText(paths.RestoreMarkerFile).Trim() is { Length: > 0 } path ? path : null;
@@ -142,6 +164,8 @@ public sealed class AdminStore(Database database, AppPaths paths, TimeProvider t
     public static bool ApplyPendingRestore(AppPaths paths)
     {
         ArgumentNullException.ThrowIfNull(paths);
+        // Nothing of the app runs yet, so whatever a backup or a restore left behind is a leftover.
+        RemoveLeftovers(paths);
         if (!File.Exists(paths.RestoreMarkerFile))
         {
             return false;
@@ -234,9 +258,21 @@ public sealed class AdminStore(Database database, AppPaths paths, TimeProvider t
         var path = Path.Combine(paths.BackupDirectory, name);
         var staging = Path.Combine(paths.BackupDirectory, "." + Guid.NewGuid().ToString("N") + ".staging");
         var partial = path + ".partial";
+        lock (_stagingGate)
+        {
+            if (_backingUp == 0)
+            {
+                // A copy of the database and of the kit's store left by a backup the app did not finish.
+                RemoveLeftovers(paths);
+            }
+
+            // Made under the same lock: a second backup that starts now must not take this folder for a leftover.
+            Directory.CreateDirectory(staging);
+            _backingUp++;
+        }
+
         try
         {
-            Directory.CreateDirectory(staging);
             var stagedDatabase = Path.Combine(staging, DatabaseEntry);
             var stagedKit = new List<string>();
             IAsyncDisposable? pause = null;
@@ -300,6 +336,10 @@ public sealed class AdminStore(Database database, AppPaths paths, TimeProvider t
         {
             DeleteQuietly(staging);
             File.Delete(partial);
+            lock (_stagingGate)
+            {
+                _backingUp--;
+            }
         }
     }
 
@@ -357,8 +397,13 @@ public sealed class AdminStore(Database database, AppPaths paths, TimeProvider t
     /// What the memory service holds of the deleted items is removed by its feeder, which finds them by
     /// the ledger at its next pass. The facts it extracted from chats are not items of the app, so
     /// deleting the memories also asks it to forget those, by a setting kept in the database
-    /// (<see cref="SettingKeys.MemoryProviderForgetFacts"/>): a service that is off or down now does it
-    /// when it is next ready.
+    /// (<see cref="SettingKeys.MemoryProviderForgetFacts"/>): a ready service wipes them, one that is off
+    /// or down has its store removed from the disk at once.
+    /// </para>
+    /// <para>
+    /// The setting is saved before the deletion commits. Should the app stop between the two, the facts
+    /// are forgotten while the memories stay, which is the safe side; the other order would keep the facts
+    /// of memories the user deleted.
     /// </para>
     /// </remarks>
     public long Delete(string key)
@@ -367,6 +412,11 @@ public sealed class AdminStore(Database database, AppPaths paths, TimeProvider t
         if (category.Tables is null)
         {
             return -1;
+        }
+
+        if (category.Key == "memories")
+        {
+            settings.SetValue(SettingKeys.MemoryProviderForgetFacts, true);
         }
 
         long removed = 0;
@@ -382,11 +432,6 @@ public sealed class AdminStore(Database database, AppPaths paths, TimeProvider t
             }
 
             transaction.Commit();
-        }
-
-        if (category.Key == "memories")
-        {
-            settings.SetValue(SettingKeys.MemoryProviderForgetFacts, true);
         }
 
         return removed;
@@ -494,14 +539,14 @@ public sealed class AdminStore(Database database, AppPaths paths, TimeProvider t
     /// <summary>A backup made before backups held the memory kit: the kit's folder goes aside, then the database is replaced.</summary>
     private static bool RestoreDatabase(AppPaths paths, string backup)
     {
-        PutInPlace(paths, () => File.Copy(backup, paths.DatabaseFile, overwrite: true));
+        PutInPlace(paths, () => File.Copy(backup, paths.DatabaseFile, overwrite: true), newKit: null);
         return true;
     }
 
     /// <summary>A zip: checked, unpacked next to the data, then put in place of the database and of the kit's folder together.</summary>
     private static bool RestoreZip(AppPaths paths, string backup)
     {
-        var staging = Path.Combine(paths.DataDirectory, "restore-staging");
+        var staging = Path.Combine(paths.DataDirectory, RestoreStagingFolder);
         DeleteQuietly(staging);
         try
         {
@@ -536,14 +581,7 @@ public sealed class AdminStore(Database database, AppPaths paths, TimeProvider t
             }
 
             var kit = Path.Combine(staging, "memory-kit");
-            PutInPlace(paths, () =>
-            {
-                File.Move(database, paths.DatabaseFile);
-                if (Directory.Exists(kit))
-                {
-                    Directory.Move(kit, paths.MemoryKitDirectory);
-                }
-            });
+            PutInPlace(paths, () => File.Move(database, paths.DatabaseFile), Directory.Exists(kit) ? kit : null);
             return true;
         }
         finally
@@ -575,52 +613,185 @@ public sealed class AdminStore(Database database, AppPaths paths, TimeProvider t
     }
 
     /// <summary>
-    /// Moves the memory kit's folder and the database aside, then runs <paramref name="place"/>, which puts
-    /// the backup's in their place. When that fails, what was moved aside is put back as far as it can be.
+    /// Moves the memory kit's folder and the database aside, puts <paramref name="newKit"/> in the kit's
+    /// place (when there is one), then runs <paramref name="placeDatabase"/>, which puts the backup's
+    /// database in place. When any step fails, both are put back as they were: everything or nothing.
     /// </summary>
     /// <remarks>
-    /// The kit's folder goes first: when it cannot be moved (a kit that still runs), nothing is restored,
-    /// and the database and the kit's store never disagree.
+    /// <para>
+    /// The kit's folder goes first: when it cannot be moved (a kit that still runs), nothing is restored.
+    /// A step that fails later (a full disk, a file a scanner holds) undoes the steps before it, so the
+    /// database and the kit's store never come from two different moments: a ledger that describes
+    /// another store would point at copies the kit does not hold, and miss the ones it does.
+    /// </para>
+    /// <para>
+    /// On the way back the kit's folder this placed is renamed aside (<see cref="RestoreFailedFolder"/>),
+    /// not deleted: a delete can fail half way on one file and leave the folder in the old one's place.
+    /// When the way back still cannot be completed, the exception says so (<see cref="RestoreNotUndone"/>).
+    /// </para>
+    /// <para><c>internal</c> for tests, which make a step fail.</para>
     /// </remarks>
-    private static void PutInPlace(AppPaths paths, Action place)
+    /// <exception cref="IOException">
+    /// A step failed. Everything is back as it was, or the message is <see cref="RestoreNotUndone"/>.
+    /// </exception>
+    internal static void PutInPlace(AppPaths paths, Action placeDatabase, string? newKit)
     {
         var kitAside = MoveAside(paths.MemoryKitDirectory);
-        var databaseAside = false;
+        var databaseMoving = false;
+        var kitPlaced = false;
+        var placing = false;
         try
         {
-            databaseAside = MoveDatabaseAside(paths);
-            place();
+            ClearDatabaseAside(paths);
+            databaseMoving = true;
+            MoveDatabaseAside(paths);
+            if (newKit is not null)
+            {
+                Directory.Move(newKit, paths.MemoryKitDirectory);
+                kitPlaced = true;
+            }
+
+            placing = true;
+            placeDatabase();
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            if (databaseAside && !File.Exists(paths.DatabaseFile))
+            // Every step of the way back is tried, whatever one of them does.
+            if (placing)
             {
-                File.Move(paths.DatabaseFile + ".before-restore", paths.DatabaseFile);
+                Quietly(() => File.Delete(paths.DatabaseFile));
+            }
+
+            if (databaseMoving)
+            {
+                Quietly(() => PutDatabaseBack(paths));
+            }
+
+            if (kitPlaced)
+            {
+                var failed = Path.Combine(paths.DataDirectory, RestoreFailedFolder);
+                DeleteQuietly(failed);
+                Quietly(() => Directory.Move(paths.MemoryKitDirectory, failed));
             }
 
             if (kitAside && !Directory.Exists(paths.MemoryKitDirectory))
             {
-                Directory.Move(paths.MemoryKitDirectory + ".before-restore", paths.MemoryKitDirectory);
+                Quietly(() => Directory.Move(paths.MemoryKitDirectory + ".before-restore", paths.MemoryKitDirectory));
+            }
+
+            if (kitPlaced)
+            {
+                // Out of the way now; what cannot go yet goes at the next start (RemoveLeftovers).
+                DeleteQuietly(Path.Combine(paths.DataDirectory, RestoreFailedFolder));
+            }
+
+            if (!IsBack(paths, databaseMoving, kitAside))
+            {
+                throw new IOException(RestoreNotUndone, ex);
             }
 
             throw;
         }
     }
 
-    /// <summary>Moves the database aside as <c>.before-restore</c>, with what was not yet written into it.</summary>
-    private static bool MoveDatabaseAside(AppPaths paths)
+    /// <summary>
+    /// True when the way back of <see cref="PutInPlace"/> is complete: nothing of the database waits
+    /// aside, and the kit's folder is the one from before (or none, when there was none).
+    /// </summary>
+    private static bool IsBack(AppPaths paths, bool databaseMoved, bool kitWasThere)
     {
-        var moved = false;
-        if (File.Exists(paths.DatabaseFile))
+        var aside = paths.DatabaseFile + ".before-restore";
+        var databaseBack = !databaseMoved || _databaseCompanions.Prepend(string.Empty).All(suffix => !File.Exists(aside + suffix));
+        var kitBack = kitWasThere
+            ? Directory.Exists(paths.MemoryKitDirectory) && !Directory.Exists(paths.MemoryKitDirectory + ".before-restore")
+            : !Directory.Exists(paths.MemoryKitDirectory);
+        return databaseBack && kitBack;
+    }
+
+    /// <summary>Removes the database a restore before put aside, with its companions, to make room.</summary>
+    private static void ClearDatabaseAside(AppPaths paths)
+    {
+        foreach (var suffix in _databaseCompanions.Prepend(string.Empty))
         {
-            File.Move(paths.DatabaseFile, paths.DatabaseFile + ".before-restore", overwrite: true);
-            moved = true;
+            File.Delete(paths.DatabaseFile + ".before-restore" + suffix);
+        }
+    }
+
+    /// <summary>
+    /// Moves the database aside as <c>.before-restore</c>, with what was not yet written into it (its
+    /// write-ahead log). Call after <see cref="ClearDatabaseAside"/>.
+    /// </summary>
+    private static void MoveDatabaseAside(AppPaths paths)
+    {
+        // The log goes along: what was not yet written into the old file belongs to the old file, and
+        // SQLite finds it next to it by name.
+        foreach (var suffix in _databaseCompanions.Prepend(string.Empty))
+        {
+            if (File.Exists(paths.DatabaseFile + suffix))
+            {
+                File.Move(paths.DatabaseFile + suffix, paths.DatabaseFile + ".before-restore" + suffix);
+            }
+        }
+    }
+
+    /// <summary>Puts back what <see cref="MoveDatabaseAside"/> moved.</summary>
+    private static void PutDatabaseBack(AppPaths paths)
+    {
+        var aside = paths.DatabaseFile + ".before-restore";
+        foreach (var suffix in _databaseCompanions.Prepend(string.Empty))
+        {
+            if (File.Exists(aside + suffix) && !File.Exists(paths.DatabaseFile + suffix))
+            {
+                File.Move(aside + suffix, paths.DatabaseFile + suffix);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Removes what a backup or a restore left when the app stopped in the middle of it: the staging
+    /// folders, which hold a copy of the database and of the kit's store, and a zip not finished.
+    /// </summary>
+    /// <remarks>
+    /// Called at the start, before anything else runs, and before a backup when no other one runs. A copy
+    /// left there would keep data the user may delete since, and take room for nothing.
+    /// </remarks>
+    internal static void RemoveLeftovers(AppPaths paths)
+    {
+        DeleteQuietly(Path.Combine(paths.DataDirectory, RestoreStagingFolder));
+        DeleteQuietly(Path.Combine(paths.DataDirectory, RestoreFailedFolder));
+        if (!Directory.Exists(paths.BackupDirectory))
+        {
+            return;
         }
 
-        // What was not yet written into the old file belongs to the old file.
-        File.Delete(paths.DatabaseFile + "-wal");
-        File.Delete(paths.DatabaseFile + "-shm");
-        return moved;
+        try
+        {
+            foreach (var folder in Directory.EnumerateDirectories(paths.BackupDirectory, "*.staging"))
+            {
+                DeleteQuietly(folder);
+            }
+
+            foreach (var file in Directory.EnumerateFiles(paths.BackupDirectory, "*.partial"))
+            {
+                Quietly(() => File.Delete(file));
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Tried again at the next start or backup.
+        }
+    }
+
+    private static void Quietly(Action action)
+    {
+        try
+        {
+            action();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // One step of a clean-up or a way back; the others are still tried.
+        }
     }
 
     /// <summary>Moves a folder aside as <c>.before-restore</c>, in place of the one a restore before left. False when there is none.</summary>

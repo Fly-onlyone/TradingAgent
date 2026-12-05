@@ -3,6 +3,7 @@
 // library would, and writes what happened to GUARD_PROBE_OUT. Writes nothing to stdout or stderr.
 import fs from 'node:fs';
 import net from 'node:net';
+import tls from 'node:tls';
 import dns from 'node:dns';
 import http from 'node:http';
 
@@ -47,9 +48,36 @@ async function probe() {
       dns.lookup('example.invalid', (error) => (error ? reject(error) : resolve()));
     })),
     dnsPromises: await attempt(() => dns.promises.lookup('example.invalid')),
+    // A UNC path names a pipe of another computer.
+    uncPipe: await attempt(() => connectOnce({ path: '\\\\example.invalid\\pipe\\probe' })),
+    uncPipeSlashes: await attempt(() => connectOnce('//example.invalid/pipe/probe')),
+    // A local pipe's prefix that climbs out of the pipe namespace into a share of another computer.
+    pipeDotDot: await attempt(() => connectOnce({ path: '\\\\.\\pipe\\..\\UNC\\example.invalid\\share\\pipe\\probe' })),
+    pipeDotDotSlashes: await attempt(() => connectOnce('//?/pipe/../UNC/example.invalid/share/pipe/probe')),
+    tlsUncPipe: await attempt(() => new Promise((resolve, reject) => {
+      const socket = tls.connect({ path: '\\\\example.invalid\\pipe\\probe' });
+      socket.once('secureConnect', resolve);
+      socket.once('error', reject);
+    })),
+    localPipe: await attempt(() => connectLocalPipe()),
     loopback: await attempt(() => connectOnce({ host: '127.0.0.1', port: loopbackPort })),
   };
   fs.writeFileSync(out, JSON.stringify(result));
+}
+
+/** A pipe of this computer, served here: the guard lets it through. */
+async function connectLocalPipe() {
+  const name = `\\\\.\\pipe\\memory-kit-probe-${process.pid}`;
+  const server = net.createServer((socket) => socket.end());
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(name, resolve);
+  });
+  try {
+    await connectOnce({ path: name });
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
 }
 
 const timer = setInterval(() => {

@@ -10,6 +10,7 @@ using TradingAgent.Core.Agent;
 using TradingAgent.Core.Hosting;
 using TradingAgent.Core.Memory;
 using TradingAgent.Core.Settings;
+using TradingAgent.Data.Knowledge;
 
 namespace TradingAgent.Agent.Memory.Mem0;
 
@@ -26,7 +27,9 @@ namespace TradingAgent.Agent.Memory.Mem0;
 /// <para>
 /// <b>Trust is decided here, not in the kit.</b> What the kit extracts from a chat turn arrives as not
 /// trusted. Each fact is checked in this class (<see cref="SyncTurnAsync"/>), and only then marked as
-/// trusted. Recall asks for trusted items only, and the manager drops any item not marked so.
+/// trusted; a fact left unchecked is swept. Recall asks for trusted items only, reads a copy of the
+/// app's own items from the app's tables (<see cref="ProviderHits"/>), and the manager drops any item
+/// not marked so.
 /// </para>
 /// <para>
 /// <b>Nothing a member is given or returns is logged</b>: no question, no memory, no turn, and no
@@ -38,7 +41,7 @@ namespace TradingAgent.Agent.Memory.Mem0;
 /// with a sentence fit to show.
 /// </para>
 /// </remarks>
-public sealed partial class Mem0Service : IBackgroundService, IMemoryService, IChatFactExtraction, IProviderFeeding, IMemoryServicePause
+public sealed partial class Mem0Service : IBackgroundService, IMemoryService, IChatFactExtraction, IProviderFeeding, IMemoryServicePause, ITurnSyncLimit
 {
     public const string ProviderName = "mem0";
 
@@ -68,11 +71,57 @@ public sealed partial class Mem0Service : IBackgroundService, IMemoryService, IC
 
     public const string PausedForBackup = "The memory service is paused while a backup is made.";
 
+    public const string CloudModel =
+        "The memory service does not use cloud models: a model whose name ends in -cloud, or whose tag holds cloud, runs at another company, and the text would leave this computer.";
+
+    public const string StoreNotMoved =
+        "The memory service could not move its facts to the new embedding model. Switch back to the embedding model it had, or press \"Remove everything from the service\" on the Knowledge page.";
+
     /// <summary>The longest text the kit takes in one argument.</summary>
     public const int MaxTextCharacters = 8000;
 
+    /// <summary>The most ids the kit takes in one <c>delete</c>.</summary>
+    public const int MaxIdsPerCall = 500;
+
     /// <summary>The longest wait for <c>add_turn</c>: a local chat model reads a long extraction prompt.</summary>
     public static readonly TimeSpan TurnTimeout = TimeSpan.FromMinutes(5);
+
+    /// <summary>
+    /// The longest wait for <c>rebuild</c>, which embeds every fact again with the new model, one call each.
+    /// </summary>
+    public static readonly TimeSpan RebuildTimeout = TimeSpan.FromMinutes(10);
+
+    /// <summary>How long the watched settings must be quiet before a change of them starts the kit again.</summary>
+    /// <remarks>
+    /// The Knowledge page saves a model name or an address at every key the user types. Without the wait,
+    /// typing "nomic-embed-text" would start the kit sixteen times, each start probing the model server.
+    /// </remarks>
+    public static readonly TimeSpan SettleDelay = TimeSpan.FromSeconds(2);
+
+    /// <summary>How long the kit must stay ready before its restart wait goes back to the shortest.</summary>
+    /// <remarks>A kit that dies right after each start would otherwise be started every 2 seconds for ever.</remarks>
+    public static readonly TimeSpan StableAfter = TimeSpan.FromMinutes(1);
+
+    /// <summary>How often a ready kit is swept for facts the app's check never trusted.</summary>
+    public static readonly TimeSpan FactSweepInterval = TimeSpan.FromMinutes(5);
+
+    /// <summary>How old a fact that is not trusted must be before the sweep deletes it.</summary>
+    /// <remarks>
+    /// Longer than the moment between <c>add_turn</c> storing a fact and <see cref="SyncTurnAsync"/>
+    /// checking it, as a rule. Not always: marking facts trusted costs one embedding call each, so a
+    /// turn of many facts on a slow embedder can still be at it after this. So the sweep also waits
+    /// while a turn sync is under way (<see cref="SweepUncheckedFactsAsync"/>).
+    /// </remarks>
+    public static readonly TimeSpan UncheckedFactAge = TimeSpan.FromMinutes(10);
+
+    /// <summary>The longest wait for the kit to stop so that its store can be removed (<see cref="ForgetFactsIfAskedAsync"/>).</summary>
+    private static readonly TimeSpan _forgetPauseLimit = TimeSpan.FromSeconds(20);
+
+    /// <summary>What a turn's sync may take beyond its three calls.</summary>
+    private static readonly TimeSpan _syncMargin = TimeSpan.FromSeconds(30);
+
+    /// <summary>How much longer the client waits for a request than the longest wait of any call.</summary>
+    private static readonly TimeSpan _clientMargin = TimeSpan.FromMinutes(1);
 
     /// <summary>How long the handshake of a start may take.</summary>
     public static readonly TimeSpan StartTimeout = TimeSpan.FromSeconds(60);
@@ -108,6 +157,7 @@ public sealed partial class Mem0Service : IBackgroundService, IMemoryService, IC
     private readonly IMemoryKitLauncher _launcher;
     private readonly ISettingsStore _settings;
     private readonly IMemoryProviderLedger _ledger;
+    private readonly KnowledgeIndex _index;
     private readonly AppInfo _info;
     private readonly TimeProvider _time;
     private readonly ILogger<Mem0Service> _logger;
@@ -117,6 +167,16 @@ public sealed partial class Mem0Service : IBackgroundService, IMemoryService, IC
     private Task _supervisor = Task.CompletedTask;
     private TaskCompletionSource _restart = NewSignal();
     private volatile McpClient? _client;
+
+    /// <summary>
+    /// The kit whose store was built with another embedding model and whose facts could not be moved.
+    /// Only a full wipe is asked of it (<see cref="WipeAsync"/>), the user's choice.
+    /// </summary>
+    private volatile McpClient? _stuck;
+
+    /// <summary>Starts the kit again once the watched settings were quiet for <see cref="SettleTime"/>. Guarded by <see cref="_sync"/>.</summary>
+    private ITimer? _settle;
+
     private volatile State _state = new(ProviderStatus.Stopped, MemoryAvailability.Missing(SwitchedOff), SwitchedOff, false);
     private volatile Wanted? _running;
     private volatile bool _needsFeeding;
@@ -130,16 +190,27 @@ public sealed partial class Mem0Service : IBackgroundService, IMemoryService, IC
     /// <summary>1 while the facts are being removed (<see cref="ForgetFactsIfAskedAsync"/>).</summary>
     private int _forgetting;
 
+    /// <summary>Turn syncs under way (<see cref="SyncTurnAsync"/>); the sweep of unchecked facts waits for them.</summary>
+    private int _turnSyncs;
+
+    /// <summary>1 when a sweep was put off for a turn sync; the last sync to end then wakes the sweep.</summary>
+    private int _sweepPutOff;
+
+    /// <summary>Completed when a sweep that was put off may run now. New after each wake.</summary>
+    private TaskCompletionSource _sweepAgain = NewSignal();
+
     /// <param name="launcher">Starts the kit.</param>
     /// <param name="settings">Tells whether the kit is wanted and how it is started, and when that changes.</param>
     /// <param name="ledger">The kit's ids of what the app fed it, under <see cref="ProviderName"/>.</param>
+    /// <param name="index">The app's own items: a recall hit for one of them is read from here, not from the kit.</param>
     /// <param name="info">The app's version, told to the kit.</param>
-    /// <param name="time">Clock for the waits between restarts.</param>
+    /// <param name="time">Clock for the waits between restarts, the settling of settings and the sweeps.</param>
     /// <param name="logger">Receives states, counts and failure kinds. Never text.</param>
     public Mem0Service(
         IMemoryKitLauncher launcher,
         ISettingsStore settings,
         IMemoryProviderLedger ledger,
+        KnowledgeIndex index,
         AppInfo info,
         TimeProvider time,
         ILogger<Mem0Service> logger)
@@ -147,12 +218,14 @@ public sealed partial class Mem0Service : IBackgroundService, IMemoryService, IC
         ArgumentNullException.ThrowIfNull(launcher);
         ArgumentNullException.ThrowIfNull(settings);
         ArgumentNullException.ThrowIfNull(ledger);
+        ArgumentNullException.ThrowIfNull(index);
         ArgumentNullException.ThrowIfNull(info);
         ArgumentNullException.ThrowIfNull(time);
         ArgumentNullException.ThrowIfNull(logger);
         _launcher = launcher;
         _settings = settings;
         _ledger = ledger;
+        _index = index;
         _info = info;
         _time = time;
         _logger = logger;
@@ -198,6 +271,27 @@ public sealed partial class Mem0Service : IBackgroundService, IMemoryService, IC
     /// <summary>The first pause between two questions whether the kit is ready; it doubles up to 30 s. Tests set a shorter one.</summary>
     public TimeSpan ReadyPoll { get; init; } = TimeSpan.FromSeconds(2);
 
+    /// <summary>How long the watched settings must be quiet before the kit is started again. Tests set a shorter one.</summary>
+    /// <remarks>See <see cref="SettleDelay"/>, its value outside tests.</remarks>
+    public TimeSpan SettleTime { get; init; } = SettleDelay;
+
+    /// <inheritdoc/>
+    /// <remarks>
+    /// <c>add_turn</c>, then <c>delete</c> and <c>trust</c>, each with its own wait, and a margin. The
+    /// manager's own limit is shorter than an extraction may take; given up there, the kit would go on
+    /// and store facts nobody checks.
+    /// </remarks>
+    public TimeSpan TurnSyncLimit => TurnTimeout + WriteTimeout + WriteTimeout + _syncMargin;
+
+    /// <summary>The client's own limit for one request: longer than the wait of any call.</summary>
+    /// <remarks>
+    /// The client takes one limit for every request on the connection. Were it shorter than a call's own
+    /// wait (a rebuild's ten minutes), the client would end that call first, as a failed connection, and
+    /// the kit would be started again and rebuild again, for ever. Longer, the call's own wait ends it,
+    /// as a timeout.
+    /// </remarks>
+    internal TimeSpan ClientRequestLimit => new[] { TurnTimeout, RebuildTimeout, StartTimeout, WriteTimeout, CallTimeout }.Max() + _clientMargin;
+
     /// <summary>Called by the feeder once everything was fed again.</summary>
     public void FeedingDone() => _needsFeeding = false;
 
@@ -235,6 +329,12 @@ public sealed partial class Mem0Service : IBackgroundService, IMemoryService, IC
         }
 
         _settings.Changed -= OnSettingChanged;
+        lock (_sync)
+        {
+            _settle?.Dispose();
+            _settle = null;
+        }
+
         await stopping.CancelAsync().ConfigureAwait(false);
         try
         {
@@ -316,7 +416,12 @@ public sealed partial class Mem0Service : IBackgroundService, IMemoryService, IC
     /// <remarks>
     /// <para>
     /// A fed item comes back under its own kind and id, so the manager drops it when the built-in
-    /// provider found it too. A fact comes back as <see cref="KnowledgeKinds.Fact"/> under the kit's id.
+    /// provider found it too. Its text and its trust are the app's, read again from the app's tables
+    /// (<see cref="ProviderHits.Resolve"/>): the kit's copy may be stray or stale (stored when the app
+    /// stopped before it noted the copy, or of an item edited or deleted since). A hit whose item is gone,
+    /// out of use, or not trusted by the app's rule is dropped. A fact comes back as
+    /// <see cref="KnowledgeKinds.Fact"/> under the kit's id, with the kit's mark, which only the app's own
+    /// check sets.
     /// </para>
     /// <para>
     /// The kit is asked for the bar of the built-in recall
@@ -348,7 +453,7 @@ public sealed partial class Mem0Service : IBackgroundService, IMemoryService, IC
                     wait,
                     cancellationToken)
                 .ConfigureAwait(false);
-            return Results(result);
+            return Admitted(ProviderHits.Resolve(_index, Results(result)));
         }
 #pragma warning disable CA1031 // Recall helps a turn and must never stop one, whatever went wrong.
         catch (Exception ex)
@@ -431,8 +536,13 @@ public sealed partial class Mem0Service : IBackgroundService, IMemoryService, IC
     /// </para>
     /// <para>
     /// The kit stores every fact as not trusted, and <c>trust</c> and <c>delete</c> come after
-    /// <c>add_turn</c>. When the app stops between them, a fact stays as it was stored: not trusted, so
-    /// never recalled unasked, and shown to the user, who can delete it. That is the safe side.
+    /// <c>add_turn</c>. When the app stops between them, or gives up waiting while the kit goes on, a
+    /// fact stays as it was stored: not trusted, so never recalled unasked, and deleted by the next sweep
+    /// once it is <see cref="UncheckedFactAge"/> old (<see cref="SweepUncheckedFactsAsync"/>).
+    /// </para>
+    /// <para>
+    /// A kit that answers <c>busy</c> holds too many turns already: this turn is skipped, which is not a
+    /// failure of the kit, and nothing of it is stored.
     /// </para>
     /// </remarks>
     public async Task SyncTurnAsync(TurnRecord turn, CancellationToken cancellationToken)
@@ -444,21 +554,44 @@ public sealed partial class Mem0Service : IBackgroundService, IMemoryService, IC
             return;
         }
 
+        Interlocked.Increment(ref _turnSyncs);
+        try
+        {
+            await SyncCheckedAsync(client, turn, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            TurnSyncEnded();
+        }
+    }
+
+    /// <summary>The work of <see cref="SyncTurnAsync"/>, counted as under way by it.</summary>
+    private async Task SyncCheckedAsync(McpClient client, TurnRecord turn, CancellationToken cancellationToken)
+    {
         var user = Cut(turn.UserText);
         var reply = Cut(turn.ReplyText);
-        var result = await CallAsync(
-            client,
-            "add_turn",
-            writer =>
-            {
-                writer.WriteStartObject();
-                writer.WriteString("session_id", turn.SessionId);
-                writer.WriteString("user", user);
-                writer.WriteString("assistant", reply);
-                writer.WriteEndObject();
-            },
-            TurnTimeout,
-            cancellationToken).ConfigureAwait(false);
+        JsonElement result;
+        try
+        {
+            result = await CallAsync(
+                client,
+                "add_turn",
+                writer =>
+                {
+                    writer.WriteStartObject();
+                    writer.WriteString("session_id", turn.SessionId);
+                    writer.WriteString("user", user);
+                    writer.WriteString("assistant", reply);
+                    writer.WriteEndObject();
+                },
+                TurnTimeout,
+                cancellationToken).ConfigureAwait(false);
+        }
+        catch (MemoryKitException ex) when (ex.Code == MemoryKitException.Busy)
+        {
+            LogTurnSkipped(_logger, turn.SessionId);
+            return;
+        }
 
         var own = MemoryRun.WordsOf([user]);
         var good = new List<string>();
@@ -493,6 +626,15 @@ public sealed partial class Mem0Service : IBackgroundService, IMemoryService, IC
         }
 
         LogTurnChecked(_logger, turn.SessionId, good.Count, bad.Count);
+    }
+
+    /// <summary>Counts a turn sync as ended; the last one wakes a sweep that was put off for it.</summary>
+    private void TurnSyncEnded()
+    {
+        if (Interlocked.Decrement(ref _turnSyncs) == 0 && Interlocked.Exchange(ref _sweepPutOff, 0) == 1)
+        {
+            Volatile.Read(ref _sweepAgain).TrySetResult();
+        }
     }
 
     /// <summary>Does nothing: the kit keeps nothing per session that must be let go.</summary>
@@ -657,11 +799,26 @@ public sealed partial class Mem0Service : IBackgroundService, IMemoryService, IC
     /// still holds of that kind is fed again by the feeder: the app's store is the truth.
     /// </summary>
     /// <exception cref="MemoryKitException">The kit is not ready, or failed; the message says why, for the user.</exception>
+    /// <remarks>
+    /// A full wipe also works on a kit whose store was built with another embedding model and whose facts
+    /// could not be moved (<see cref="StoreNotMoved"/>): that is the choice the user is offered. The kit is
+    /// then started again, finds a store that matches, and is fed everything.
+    /// </remarks>
     public async Task WipeAsync(string? kind, CancellationToken cancellationToken)
     {
         string? kitKind = null;
         if (kind is not null && (kitKind = MemoryKitKinds.ToKit(kind)) is null)
         {
+            return;
+        }
+
+        if (kitKind is null && _client is null && _stuck is { } stuck)
+        {
+            await CallAsync(stuck, "wipe", "{}", TurnTimeout, cancellationToken).ConfigureAwait(false);
+            _ledger.ForgetAll(ProviderName, null);
+            _needsFeeding = true;
+            LogStoreRenewed(_logger);
+            Reload();
             return;
         }
 
@@ -683,6 +840,161 @@ public sealed partial class Mem0Service : IBackgroundService, IMemoryService, IC
             kitKind is null ? TurnTimeout : WriteTimeout,
             cancellationToken).ConfigureAwait(false);
         _ledger.ForgetAll(ProviderName, kind);
+    }
+
+    /// <summary>Every copy the kit holds of the app's items of one kind, by the kit's ids. Empty for a kind the kit does not mirror.</summary>
+    /// <exception cref="MemoryKitException">The kit is not ready, or failed.</exception>
+    public async Task<IReadOnlyList<HeldCopy>> HeldAsync(string kind, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(kind);
+        if (kind == KnowledgeKinds.Fact || MemoryKitKinds.ToKit(kind) is not { } kitKind)
+        {
+            return [];
+        }
+
+        var items = await IdsAsync(ReadyClient(), kitKind, cancellationToken).ConfigureAwait(false);
+        return [.. items.Select(item => new HeldCopy(item.Id, item.ItemId))];
+    }
+
+    /// <summary>Removes copies by the kit's ids, at most <see cref="MaxIdsPerCall"/> in one call.</summary>
+    /// <exception cref="MemoryKitException">The kit is not ready, or failed.</exception>
+    public async Task DropAsync(IReadOnlyList<string> providerIds, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(providerIds);
+        if (providerIds.Count == 0)
+        {
+            return;
+        }
+
+        var client = ReadyClient();
+        foreach (var chunk in providerIds.Chunk(MaxIdsPerCall))
+        {
+            await CallAsync(client, "delete", writer => WriteIds(writer, chunk), WriteTimeout, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// Deletes the facts the app's check never trusted that are older than <see cref="UncheckedFactAge"/>.
+    /// Returns how many; a failure is logged and waits for the next sweep.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// A fact that is not trusted either failed the check (and its deletion did not get through) or was
+    /// never checked: the app stopped, or stopped waiting, while the kit extracted it. Neither may be kept.
+    /// It would never be recalled unasked, but the agent's search returns it, and the kit's chat model is
+    /// shown it as a stored fact when it extracts the next ones.
+    /// </para>
+    /// <para>
+    /// While a turn sync of this service is under way the sweep does nothing: the sync may still be
+    /// marking facts trusted that are older than <see cref="UncheckedFactAge"/>. The last sync to end
+    /// wakes the sweep (<see cref="SweepFactsWhileReadyAsync"/>).
+    /// </para>
+    /// </remarks>
+    internal async Task<int> SweepUncheckedFactsAsync(McpClient client, CancellationToken cancellationToken)
+    {
+        // Said first, looked at second: a sync that ends between the two lines still sees it and wakes the sweep.
+        Interlocked.Exchange(ref _sweepPutOff, 1);
+        if (Volatile.Read(ref _turnSyncs) > 0)
+        {
+            LogSweepPutOff(_logger);
+            return 0;
+        }
+
+        Interlocked.Exchange(ref _sweepPutOff, 0);
+        try
+        {
+            var cutoff = _time.GetUtcNow() - UncheckedFactAge;
+            // A fact whose time cannot be read is old: the kit writes one for every fact it stores.
+            var stale = (await IdsAsync(client, MemoryKitKinds.Fact, cancellationToken).ConfigureAwait(false))
+                .Where(item => !item.Trusted && (item.CreatedAt is not { } created || created < cutoff))
+                .Select(item => item.Id)
+                .ToList();
+            foreach (var chunk in stale.Chunk(MaxIdsPerCall))
+            {
+                await CallAsync(client, "delete", writer => WriteIds(writer, chunk), WriteTimeout, cancellationToken).ConfigureAwait(false);
+            }
+
+            if (stale.Count > 0)
+            {
+                LogUncheckedFactsSwept(_logger, stale.Count);
+            }
+
+            return stale.Count;
+        }
+        catch (MemoryKitException ex)
+        {
+            LogCallFailed(_logger, "the sweep of unchecked facts", ex.Code);
+            return 0;
+        }
+    }
+
+    /// <summary>The kit's <c>ids</c> of one kind: no text, only ids, trust and time.</summary>
+    private async Task<List<KitItem>> IdsAsync(McpClient client, string kitKind, CancellationToken cancellationToken)
+    {
+        // Reads every row of the kind; slower than a search on a large store, so the wait of a write.
+        var result = await CallAsync(
+            client,
+            "ids",
+            writer =>
+            {
+                writer.WriteStartObject();
+                writer.WriteString("kind", kitKind);
+                writer.WriteEndObject();
+            },
+            WriteTimeout,
+            cancellationToken).ConfigureAwait(false);
+
+        var items = new List<KitItem>();
+        if (result.TryGetProperty("items", out var given) && given.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in given.EnumerateArray())
+            {
+                if (Text(item, "id") is { } id)
+                {
+                    var created = Text(item, "created_at") is { } time
+                        && DateTimeOffset.TryParse(time, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var parsed)
+                            ? parsed
+                            : (DateTimeOffset?)null;
+                    // Only an explicit true counts, as in a search result.
+                    items.Add(new KitItem(id, Text(item, "item_id"), item.TryGetProperty("trusted", out var mark) && mark.ValueKind == JsonValueKind.True, created));
+                }
+            }
+        }
+
+        return items;
+    }
+
+    /// <summary>
+    /// Sweeps unchecked facts now and then every <see cref="FactSweepInterval"/>, while this kit is ready,
+    /// and once more as soon as the turn syncs a sweep was put off for have ended.
+    /// </summary>
+    private async Task SweepFactsWhileReadyAsync(McpClient client, CancellationToken cancellationToken)
+    {
+        try
+        {
+            while (!cancellationToken.IsCancellationRequested)
+            {
+                // Taken before the sweep: a wake while it runs is not lost.
+                var again = Volatile.Read(ref _sweepAgain);
+                await SweepUncheckedFactsAsync(client, cancellationToken).ConfigureAwait(false);
+                using (var wait = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
+                {
+                    await Task.WhenAny(Task.Delay(FactSweepInterval, _time, wait.Token), again.Task).ConfigureAwait(false);
+                    await wait.CancelAsync().ConfigureAwait(false);
+                }
+
+                if (again.Task.IsCompleted)
+                {
+                    Interlocked.CompareExchange(ref _sweepAgain, NewSignal(), again);
+                }
+
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // This kit is no longer ready, or the app is closing.
+        }
     }
 
     /// <summary>The text of a member; null when it is missing, not text, or blank.</summary>
@@ -786,6 +1098,17 @@ public sealed partial class Mem0Service : IBackgroundService, IMemoryService, IC
         return items;
     }
 
+    /// <summary>
+    /// What recall may give the manager: facts as the kit marks them, and the app's own items as the app
+    /// holds them and the built-in recall shows them, only when the app's rule trusts them.
+    /// </summary>
+    private static List<RecalledItem> Admitted(List<ResolvedHit> hits) =>
+    [
+        .. hits
+            .Where(hit => hit.Own is null || hit.Trusted)
+            .Select(hit => hit.Own is { } own ? BuiltInMemoryProvider.ToItem(own) with { Score = hit.Hit.Score } : hit.Hit),
+    ];
+
     /// <summary>The kind of a failure, for the log: the code of the kit's answer, or the type of the exception.</summary>
     private static string Failure(Exception exception) => exception is MemoryKitException kit ? kit.Code : exception.GetType().Name;
 
@@ -806,17 +1129,19 @@ public sealed partial class Mem0Service : IBackgroundService, IMemoryService, IC
     /// <param name="cancellationToken">The caller's token. When it is cancelled, this throws <see cref="OperationCanceledException"/>.</param>
     /// <exception cref="MemoryKitException">The kit answered with an error, was late, or the connection failed.</exception>
     /// <remarks>
-    /// The client waits five minutes for any request (<see cref="TurnTimeout"/>), the wait of the slowest
-    /// tool. Shorter waits are made here with a token: the client takes one timeout for all its requests,
+    /// The client waits longer for any request than any call does (<see cref="ClientRequestLimit"/>).
+    /// Each call's own wait is made here with a token: the client takes one timeout for all its requests,
     /// and one connection carries every call.
     /// </remarks>
     private static Task<JsonElement> CallAsync(McpClient client, string tool, Action<Utf8JsonWriter> write, TimeSpan timeout, CancellationToken cancellationToken) =>
         CallAsync(client, tool, Json(write), timeout, cancellationToken);
 
-    private static async Task<JsonElement> CallAsync(McpClient client, string tool, string arguments, TimeSpan timeout, CancellationToken cancellationToken)
+    /// <param name="clock">The clock of the wait; real time when null.</param>
+    private static async Task<JsonElement> CallAsync(
+        McpClient client, string tool, string arguments, TimeSpan timeout, CancellationToken cancellationToken, TimeProvider? clock = null)
     {
-        using var limit = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        limit.CancelAfter(timeout);
+        using var timer = new CancellationTokenSource(timeout, clock ?? TimeProvider.System);
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timer.Token);
         McpCallResult result;
         try
         {
@@ -881,10 +1206,16 @@ public sealed partial class Mem0Service : IBackgroundService, IMemoryService, IC
     }
 
     /// <summary>
-    /// Removes the facts the kit extracted from chats, when <see cref="SettingKeys.MemoryProviderForgetFacts"/>
-    /// asks for it and the kit is ready, then clears the setting. Otherwise it stays, and this runs again
-    /// when the kit is next ready.
+    /// Removes the facts the kit extracted from chats when <see cref="SettingKeys.MemoryProviderForgetFacts"/>
+    /// asks for it, then clears the setting. A ready kit wipes its facts. A kit that is switched off or not
+    /// ready has its whole store removed from the disk at once, under a pause, so that no process holds the
+    /// files. When either fails the setting stays, and this runs again when the kit is next ready.
     /// </summary>
+    /// <remarks>
+    /// Waiting for a service that is off until it is next on would leave the deleted facts on the disk, and
+    /// in every backup made meanwhile. The store removed with them also held the copies of the app's items:
+    /// the ledger is forgotten, and a new store is fed everything when the service is next on.
+    /// </remarks>
     private async Task ForgetFactsIfAskedAsync(CancellationToken cancellationToken)
     {
         if (!_settings.GetValue(SettingKeys.MemoryProviderForgetFacts) || Interlocked.Exchange(ref _forgetting, 1) == 1)
@@ -894,18 +1225,25 @@ public sealed partial class Mem0Service : IBackgroundService, IMemoryService, IC
 
         try
         {
-            if (_state.Status != ProviderStatus.Ready)
+            if (_state.Status == ProviderStatus.Ready)
+            {
+                await WipeAsync(KnowledgeKinds.Fact, cancellationToken).ConfigureAwait(false);
+            }
+            else if (!await RemoveStoreAsync(cancellationToken).ConfigureAwait(false))
             {
                 return;
             }
 
-            await WipeAsync(KnowledgeKinds.Fact, cancellationToken).ConfigureAwait(false);
             _settings.SetValue(SettingKeys.MemoryProviderForgetFacts, false);
             LogFactsForgotten(_logger);
         }
         catch (MemoryKitException ex)
         {
             LogCallFailed(_logger, "forgetting facts", ex.Code);
+        }
+        catch (TimeoutException)
+        {
+            LogCallFailed(_logger, "forgetting facts", MemoryKitException.Timeout);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -914,6 +1252,46 @@ public sealed partial class Mem0Service : IBackgroundService, IMemoryService, IC
         finally
         {
             Volatile.Write(ref _forgetting, 0);
+        }
+    }
+
+    /// <summary>Removes the kit's store folder while the kit is held down. False when it could not be removed.</summary>
+    /// <exception cref="TimeoutException">The kit did not stop in time; nothing was removed.</exception>
+    /// <remarks>
+    /// The folders a rebuild uses beside the store go too: a kit ended in the middle of a rebuild leaves
+    /// the old store in <c>store.old</c>, and would put it back at its next start, facts and all.
+    /// </remarks>
+    private async Task<bool> RemoveStoreAsync(CancellationToken cancellationToken)
+    {
+        if (_launcher.StoreDirectory is not { } store)
+        {
+            return false;
+        }
+
+        var pause = await PauseAsync(_forgetPauseLimit, cancellationToken).ConfigureAwait(false);
+        await using (pause.ConfigureAwait(false))
+        {
+            try
+            {
+                var trimmed = Path.TrimEndingDirectorySeparator(store);
+                // The old store first: when it cannot go, the store stays too and the request is tried again.
+                foreach (var folder in new[] { trimmed + ".old", trimmed + ".rebuild", trimmed })
+                {
+                    if (Directory.Exists(folder))
+                    {
+                        Directory.Delete(folder, recursive: true);
+                    }
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                LogCallFailed(_logger, "removing the store", ex.GetType().Name);
+                return false;
+            }
+
+            _ledger.ForgetAll(ProviderName, null);
+            _needsFeeding = true;
+            return true;
         }
     }
 
@@ -937,8 +1315,27 @@ public sealed partial class Mem0Service : IBackgroundService, IMemoryService, IC
             return;
         }
 
+        if (_watched.Contains(e.Key))
+        {
+            // Each change moves the moment on: a model name typed key by key is one restart, not one a key.
+            lock (_sync)
+            {
+                if (_stopping is null)
+                {
+                    return;
+                }
+
+                _settle ??= _time.CreateTimer(_ => Settled(), null, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+                _settle.Change(SettleTime, Timeout.InfiniteTimeSpan);
+            }
+        }
+    }
+
+    /// <summary>The watched settings were quiet for <see cref="SettleTime"/>.</summary>
+    private void Settled()
+    {
         // Only a change that gives another start restarts: saving the same address again does not.
-        if (_watched.Contains(e.Key) && Read() != _running)
+        if (Read() != _running)
         {
             Reload();
         }
@@ -989,6 +1386,8 @@ public sealed partial class Mem0Service : IBackgroundService, IMemoryService, IC
                 {
                     var reason = wanted.Reason ?? SwitchedOff;
                     SetState(wanted.Enabled ? ProviderStatus.Failed : ProviderStatus.Stopped, MemoryAvailability.Missing(reason), reason, hasChat: false);
+                    // Asked for while the app was closing, or before this start: no kit will run to do it.
+                    _ = Task.Run(() => ForgetFactsIfAskedAsync(stopping), CancellationToken.None);
                     // Nothing changes until the user changes a setting.
                     await WaitAsync(restart.Task, Timeout.InfiniteTimeSpan, stopping).ConfigureAwait(false);
                 }
@@ -996,35 +1395,38 @@ public sealed partial class Mem0Service : IBackgroundService, IMemoryService, IC
                 {
                     SetState(ProviderStatus.Starting, MemoryAvailability.Usable, StartingUp, hasChat: false);
                     var transport = await _launcher.LaunchAsync(wanted.Options, stopping).ConfigureAwait(false);
-                    var client = new McpClient(transport, _logger, TurnTimeout);
+                    var client = new McpClient(transport, _logger, ClientRequestLimit);
                     try
                     {
-                        // False: a setting changed while the kit waited for its model server.
-                        if (await StartKitAsync(client, restart.Task, stopping).ConfigureAwait(false))
+                        var started = await StartKitAsync(client, restart.Task, stopping).ConfigureAwait(false);
+                        if (started.Outcome == KitStart.Ready)
                         {
-                            _client = client;
-                            failures = 0;
-                            var hasChat = wanted.Options.HasChat;
-                            LogReady(_logger, hasChat);
-                            SetState(ProviderStatus.Ready, MemoryAvailability.Usable, hasChat ? ReadyWithChat : ReadyWithoutChat, hasChat);
-                            if (_needsFeeding)
+                            var readySince = _time.GetUtcNow();
+                            try
                             {
-                                FeedingNeeded?.Invoke(this, EventArgs.Empty);
+                                await RunReadyAsync(client, wanted.Options.HasChat, restart.Task, stopping).ConfigureAwait(false);
                             }
-
-                            // All memories were deleted while the kit was off or down: their facts go now.
-                            _ = Task.Run(() => ForgetFactsIfAskedAsync(stopping), CancellationToken.None);
-
-                            var ended = await Task.WhenAny(client.Closed, restart.Task, Task.Delay(Timeout.InfiniteTimeSpan, stopping)).ConfigureAwait(false);
-                            if (ended == client.Closed && !stopping.IsCancellationRequested)
+                            finally
                             {
-                                throw new MemoryKitException(MemoryKitException.Connection, StoppedUnexpectedly);
+                                // Only a kit that stayed up a while counts as healthy again; one that dies at
+                                // once keeps the growing wait.
+                                if (_time.GetUtcNow() - readySince >= StableAfter)
+                                {
+                                    failures = 0;
+                                }
                             }
                         }
+                        else if (started.Outcome == KitStart.Stuck)
+                        {
+                            await WaitStuckAsync(client, restart.Task, stopping).ConfigureAwait(false);
+                        }
+
+                        // KitStart.Restart: a setting changed while the kit waited for its model server.
                     }
                     finally
                     {
                         _client = null;
+                        _stuck = null;
                         await client.DisposeAsync().ConfigureAwait(false);
                     }
                 }
@@ -1064,7 +1466,65 @@ public sealed partial class Mem0Service : IBackgroundService, IMemoryService, IC
     }
 
     /// <summary>
-    /// The handshake, the wait until the kit is ready, and a wipe when its store was built with another
+    /// The time a kit is ready: it is told so, feeding and forgetting are started, and unchecked facts are
+    /// swept until the kit closes or a restart is asked for.
+    /// </summary>
+    /// <exception cref="MemoryKitException">The kit closed by itself.</exception>
+    private async Task RunReadyAsync(McpClient client, bool hasChat, Task restart, CancellationToken stopping)
+    {
+        _client = client;
+        LogReady(_logger, hasChat);
+        SetState(ProviderStatus.Ready, MemoryAvailability.Usable, hasChat ? ReadyWithChat : ReadyWithoutChat, hasChat);
+        if (_needsFeeding)
+        {
+            FeedingNeeded?.Invoke(this, EventArgs.Empty);
+        }
+
+        // All memories were deleted while the kit was off or down: their facts go now.
+        _ = Task.Run(() => ForgetFactsIfAskedAsync(stopping), CancellationToken.None);
+
+        using var sweeps = CancellationTokenSource.CreateLinkedTokenSource(stopping);
+        var sweeping = Task.Run(() => SweepFactsWhileReadyAsync(client, sweeps.Token), CancellationToken.None);
+        try
+        {
+            var ended = await Task.WhenAny(client.Closed, restart, Task.Delay(Timeout.InfiniteTimeSpan, stopping)).ConfigureAwait(false);
+            if (ended == client.Closed && !stopping.IsCancellationRequested)
+            {
+                throw new MemoryKitException(MemoryKitException.Connection, StoppedUnexpectedly);
+            }
+        }
+        finally
+        {
+            await sweeps.CancelAsync().ConfigureAwait(false);
+            await sweeping.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        }
+    }
+
+    /// <summary>
+    /// The time a kit holds a store of another embedding model whose facts could not be moved: not ready,
+    /// and the user is told the choice (<see cref="StoreNotMoved"/>). It ends when a setting changes, or
+    /// when the user wiped the store (<see cref="WipeAsync"/>), and not by itself.
+    /// </summary>
+    /// <remarks>
+    /// Whatever made the rebuild fail (a wait, the model server, the store), it is not tried again on its
+    /// own: each try embeds every fact again, and a rebuild that takes longer than its limit, or fails on
+    /// the same fact, would do so round after round. A kit that went away is another matter: the
+    /// supervisor starts it again.
+    /// </remarks>
+    /// <exception cref="MemoryKitException">The kit closed by itself.</exception>
+    private async Task WaitStuckAsync(McpClient client, Task restart, CancellationToken stopping)
+    {
+        _stuck = client;
+        SetState(ProviderStatus.Failed, MemoryAvailability.Usable, StoreNotMoved, hasChat: false);
+        var ended = await Task.WhenAny(client.Closed, restart, Task.Delay(Timeout.InfiniteTimeSpan, stopping)).ConfigureAwait(false);
+        if (ended == client.Closed && !stopping.IsCancellationRequested)
+        {
+            throw new MemoryKitException(MemoryKitException.Connection, StoppedUnexpectedly);
+        }
+    }
+
+    /// <summary>
+    /// The handshake, the wait until the kit is ready, and a rebuild when its store was built with another
     /// embedding model. Nothing is asked of the kit before.
     /// </summary>
     /// <remarks>
@@ -1074,12 +1534,18 @@ public sealed partial class Mem0Service : IBackgroundService, IMemoryService, IC
     /// </para>
     /// <para>
     /// The kit answers <c>status</c> with <c>store: null</c> while its store holds nothing, and with
-    /// <c>matches: false</c> when it was built with another embedding model. Until that store is wiped
-    /// the kit refuses every search and every addition (<c>not_ready</c>), so the wipe comes first.
+    /// <c>matches: false</c> when it was built with another embedding model. Until that store is made new
+    /// the kit refuses every search and every addition (<c>not_ready</c>). <c>rebuild</c> makes it new and
+    /// keeps the facts, which only the kit knows; the app's items are fed again. A wipe would lose the
+    /// facts, so it is never made here: when the rebuild fails, the kit stays not ready until the user
+    /// chooses (<see cref="StoreNotMoved"/>).
+    /// </para>
+    /// <para>
+    /// The ledger is forgotten before the rebuild, whatever comes of it: a copy the old store still holds
+    /// is a stray from then on, and the feeder's sweep removes it once the store is usable again.
     /// </para>
     /// </remarks>
-    /// <returns>True when the kit is ready; false when a restart was asked for while it waited.</returns>
-    private async Task<bool> StartKitAsync(McpClient client, Task restart, CancellationToken stopping)
+    private async Task<(KitStart Outcome, string Failure)> StartKitAsync(McpClient client, Task restart, CancellationToken stopping)
     {
         try
         {
@@ -1091,17 +1557,26 @@ public sealed partial class Mem0Service : IBackgroundService, IMemoryService, IC
 
             if (await WaitReadyAsync(client, restart, stopping).ConfigureAwait(false) is not { } status)
             {
-                return false;
+                return (KitStart.Restart, string.Empty);
             }
 
             var store = status.TryGetProperty("store", out var given) && given.ValueKind == JsonValueKind.Object ? given : (JsonElement?)null;
             if (store is { } built && built.TryGetProperty("matches", out var matches) && matches.ValueKind == JsonValueKind.False)
             {
                 // The vectors on disk come from another model and would give wrong scores without a word.
-                await CallAsync(client, "wipe", "{}", WriteTimeout, stopping).ConfigureAwait(false);
                 _ledger.ForgetAll(ProviderName, null);
                 _needsFeeding = true;
-                LogStoreRenewed(_logger);
+                try
+                {
+                    // On the service's clock, so that a test can let the ten minutes pass.
+                    var rebuilt = await CallAsync(client, "rebuild", "{}", RebuildTimeout, stopping, _time).ConfigureAwait(false);
+                    LogStoreRebuilt(_logger, rebuilt.TryGetProperty("kept", out var kept) && kept.TryGetInt32(out var count) ? count : 0);
+                }
+                catch (MemoryKitException ex) when (ex.Code != MemoryKitException.Connection)
+                {
+                    LogRebuildFailed(_logger, ex.Code);
+                    return (KitStart.Stuck, ex.Code);
+                }
             }
             else if (store is null)
             {
@@ -1110,7 +1585,7 @@ public sealed partial class Mem0Service : IBackgroundService, IMemoryService, IC
                 _needsFeeding = true;
             }
 
-            return true;
+            return (KitStart.Ready, string.Empty);
         }
         catch (OperationCanceledException ex) when (!stopping.IsCancellationRequested)
         {
@@ -1232,11 +1707,26 @@ public sealed partial class Mem0Service : IBackgroundService, IMemoryService, IC
     [LoggerMessage(Level = LogLevel.Warning, Message = "The memory kit is up and waits for its embedding server, which does not answer.")]
     private static partial void LogWaitingForModelServer(ILogger logger);
 
-    [LoggerMessage(Level = LogLevel.Warning, Message = "The memory kit's store was built with another embedding model. It was emptied, and everything is fed to it again.")]
+    [LoggerMessage(Level = LogLevel.Warning, Message = "The memory kit's store was emptied, as the user chose, and everything is fed to it again.")]
     private static partial void LogStoreRenewed(ILogger logger);
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "The memory kit's store was built with another embedding model. It was made new with {Kept} facts kept, and everything else is fed to it again.")]
+    private static partial void LogStoreRebuilt(ILogger logger, int kept);
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "The memory kit's store was built with another embedding model and could not be made new ({Failure}). It is left as it is until the user chooses.")]
+    private static partial void LogRebuildFailed(ILogger logger, string failure);
 
     [LoggerMessage(Level = LogLevel.Information, Message = "The memory kit removed the facts it extracted from chats, as asked when all memories were deleted.")]
     private static partial void LogFactsForgotten(ILogger logger);
+
+    [LoggerMessage(Level = LogLevel.Information, Message = "The memory kit was busy with other turns; a turn of chat {SessionId} was skipped.")]
+    private static partial void LogTurnSkipped(ILogger logger, string sessionId);
+
+    [LoggerMessage(Level = LogLevel.Information, Message = "The memory kit deleted {Count} facts the app's check never trusted.")]
+    private static partial void LogUncheckedFactsSwept(ILogger logger, int count);
+
+    [LoggerMessage(Level = LogLevel.Debug, Message = "The sweep of unchecked facts waits until the facts of a chat turn are checked.")]
+    private static partial void LogSweepPutOff(ILogger logger);
 
     /// <param name="Enabled">True when <c>memory.provider</c> is <c>mem0</c>.</param>
     /// <param name="Options">What the kit is started with; null when it cannot be.</param>
@@ -1248,6 +1738,25 @@ public sealed partial class Mem0Service : IBackgroundService, IMemoryService, IC
     /// <param name="Text">The sentence for the user.</param>
     /// <param name="HasChat">True when the running kit extracts facts from chats.</param>
     private sealed record State(ProviderStatus Status, MemoryAvailability Availability, string Text, bool HasChat);
+
+    /// <param name="Id">The kit's id.</param>
+    /// <param name="ItemId">The app item it is a copy of; null for a fact.</param>
+    /// <param name="Trusted">The kit's mark.</param>
+    /// <param name="CreatedAt">When the kit stored it; null when it does not say.</param>
+    private sealed record KitItem(string Id, string? ItemId, bool Trusted, DateTimeOffset? CreatedAt);
+
+    /// <summary>How a start of the kit ended.</summary>
+    private enum KitStart
+    {
+        /// <summary>Ready to be asked.</summary>
+        Ready,
+
+        /// <summary>A restart was asked for while it waited for its model server.</summary>
+        Restart,
+
+        /// <summary>Its store is of another embedding model and could not be made new.</summary>
+        Stuck,
+    }
 
     /// <summary>One pause; disposing it more than once ends it once.</summary>
     private sealed class Hold(Mem0Service service) : IAsyncDisposable
