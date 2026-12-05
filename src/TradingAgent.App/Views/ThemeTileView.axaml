@@ -1,0 +1,99 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:vm="using:TradingAgent.App.ViewModels"
+             xmlns:v="using:TradingAgent.App.Views"
+             x:Class="TradingAgent.App.Views.ThemeTileView"
+             x:DataType="vm:ThemeChoiceViewModel">
+
+  <!--
+    A theme in small: its own background, its flowing line held still, and dots of its primary,
+    secondary and accent colours and of a rise and a fall. Every colour comes from the tile's own
+    preset, never from the theme in use, so the four tiles can be told apart at a glance.
+    The class "compact" gives the size of the header's selector.
+  -->
+  <UserControl.Styles>
+    <Style Selector="Border#Tile" x:DataType="vm:ThemeChoiceViewModel">
+      <Setter Property="Width" Value="150" />
+      <Setter Property="Padding" Value="10" />
+      <Setter Property="BorderBrush" Value="{DynamicResource White10Brush}" />
+    </Style>
+    <Style Selector="Border#Tile.active" x:DataType="vm:ThemeChoiceViewModel">
+      <Setter Property="BorderBrush" Value="{Binding Accent}" />
+    </Style>
+    <Style Selector="StackPanel#Parts">
+      <Setter Property="Spacing" Value="8" />
+    </Style>
+    <Style Selector="StackPanel#Dots">
+      <Setter Property="Spacing" Value="6" />
+    </Style>
+    <Style Selector="Border#Bar">
+      <Setter Property="Height" Value="40" />
+    </Style>
+    <Style Selector="PathIcon#Check">
+      <Setter Property="Width" Value="20" />
+      <Setter Property="Height" Value="20" />
+    </Style>
+    <Style Selector="Ellipse.dot">
+      <Setter Property="Width" Value="10" />
+      <Setter Property="Height" Value="10" />
+    </Style>
+    <Style Selector="TextBlock#Caption" x:DataType="vm:ThemeChoiceViewModel">
+      <Setter Property="FontSize" Value="12" />
+      <Setter Property="FontWeight" Value="Medium" />
+      <Setter Property="LetterSpacing" Value="0.336" />
+      <Setter Property="Foreground" Value="{Binding LabelBrush}" />
+    </Style>
+    <Style Selector="TextBlock#Caption.active" x:DataType="vm:ThemeChoiceViewModel">
+      <Setter Property="FontWeight" Value="Bold" />
+      <Setter Property="Foreground" Value="{Binding Accent}" />
+    </Style>
+
+    <Style Selector="v|ThemeTileView.compact">
+      <Style Selector="^ Border#Tile">
+        <Setter Property="Width" Value="110" />
+        <Setter Property="Padding" Value="8" />
+      </Style>
+      <Style Selector="^ StackPanel#Parts">
+        <Setter Property="Spacing" Value="6" />
+      </Style>
+      <Style Selector="^ Border#Bar">
+        <Setter Property="Height" Value="24" />
+      </Style>
+      <Style Selector="^ PathIcon#Check">
+        <Setter Property="Width" Value="16" />
+        <Setter Property="Height" Value="16" />
+      </Style>
+      <Style Selector="^ Ellipse.dot">
+        <Setter Property="Width" Value="8" />
+        <Setter Property="Height" Value="8" />
+      </Style>
+      <Style Selector="^ StackPanel#Dots">
+        <Setter Property="Spacing" Value="4" />
+      </Style>
+      <Style Selector="^ TextBlock#Caption">
+        <Setter Property="FontSize" Value="11.2" />
+      </Style>
+    </Style>
+  </UserControl.Styles>
+
+  <Border x:Name="Tile"
+          CornerRadius="{DynamicResource RadiusCard}"
+          BorderThickness="1.5"
+          Background="{Binding Background}"
+          Classes.active="{Binding IsActive}">
+    <StackPanel x:Name="Parts">
+      <Panel>
+        <Border x:Name="Bar" CornerRadius="{DynamicResource RadiusBase}" Background="{Binding Bar}" />
+        <PathIcon x:Name="Check" Foreground="White" Data="{StaticResource IconCheck}" IsVisible="{Binding IsActive}" />
+      </Panel>
+      <StackPanel x:Name="Dots" Orientation="Horizontal" HorizontalAlignment="Center">
+        <Ellipse Classes="dot" Fill="{Binding Dots[0]}" />
+        <Ellipse Classes="dot" Fill="{Binding Dots[1]}" />
+        <Ellipse Classes="dot" Fill="{Binding Dots[2]}" />
+        <Ellipse Classes="dot" Fill="{Binding Dots[3]}" />
+        <Ellipse Classes="dot" Fill="{Binding Dots[4]}" />
+      </StackPanel>
+      <TextBlock x:Name="Caption" HorizontalAlignment="Center" Text="{Binding Label}" Classes.active="{Binding IsActive}" />
+    </StackPanel>
+  </Border>
+</UserControl>

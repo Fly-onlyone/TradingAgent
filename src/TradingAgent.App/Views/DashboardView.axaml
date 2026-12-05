@@ -72,7 +72,7 @@
 
       <!-- The four figures. They come in one after the other. -->
       <UniformGrid Columns="4" ColumnSpacing="24" Margin="0,0,0,32" m:Enter.Children="Cascade">
-        <c:MetricTile Label="Total Equity" Kind="Kpi" IsRolling="True"
+        <c:MetricTile Label="Total Equity" Kind="Kpi" IsRolling="True" Tone="Accent"
                       Icon="{StaticResource IconAutoGraph}"
                       Value="{Binding Equity}"
                       Subtitle="{Binding Mode}"

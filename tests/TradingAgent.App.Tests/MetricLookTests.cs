@@ -58,6 +58,17 @@ public sealed class MetricLookTests
     }
 
     [AvaloniaFact]
+    public void An_accent_tile_shows_its_figure_in_the_accent_colour()
+    {
+        var headline = new MetricTile { Label = "Total Equity", Value = "$10.00", Kind = MetricKind.Kpi, Tone = MetricTone.Accent };
+        var window = Show(headline);
+
+        var accent = Resource<Color>(window, "AccentColor");
+        Assert.Equal((accent, accent), (headline.ToneColor, Colour(headline.ValueBrush)));
+        window.Close();
+    }
+
+    [AvaloniaFact]
     public void The_small_parts_draw_with_and_without_figures()
     {
         var digits = new RollingDigits { Value = "$12,345.67", FontSize = 28 };

@@ -66,8 +66,22 @@ public sealed partial class ChatView : UserControl
         }
     }
 
-    /// <summary>Closes the list of effort levels once one is chosen; a flyout does not close on a press inside it.</summary>
-    private void OnEffortChosen(object? sender, RoutedEventArgs e) => EffortButton.Flyout?.Hide();
+    /// <summary>Chooses the pressed effort level, then closes the list; a flyout does not close on a press inside it.</summary>
+    /// <remarks>
+    /// The row has no <c>Command</c> on purpose. A button raises <c>Click</c> before it runs its
+    /// command, and a hidden flyout is cut off from the page at once, so a command bound through the
+    /// page's data context is gone by the time the button asks for it. Choosing here, before hiding,
+    /// does not depend on that order.
+    /// </remarks>
+    private void OnEffortChosen(object? sender, RoutedEventArgs e)
+    {
+        if (sender is Button { DataContext: string effort } && DataContext is ChatViewModel viewModel)
+        {
+            viewModel.ChooseEffortCommand.Execute(effort);
+        }
+
+        EffortButton.Flyout?.Hide();
+    }
 
     /// <summary>Keeps the newest message in sight while a reply is written.</summary>
     private void OnNewestChanged(object? sender, EventArgs e)

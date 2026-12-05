@@ -2,6 +2,7 @@ using Avalonia;
 using Avalonia.Automation;
 using Avalonia.Controls;
 using Avalonia.Headless.XUnit;
+using Avalonia.Media;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
 using Microsoft.Data.Sqlite;
@@ -143,6 +144,89 @@ public sealed class ShellLookTests : IDisposable
     }
 
     [Fact]
+    public void A_theme_override_shows_as_the_preset_and_the_active_tile_but_is_never_saved()
+    {
+        using var services = ShellApp.BuildServices(_info, _paths);
+        var settings = services.GetRequiredService<ISettingsStore>();
+        var appearance = services.GetRequiredService<AppearanceState>();
+        settings.SetValue(SettingKeys.UiTheme, "eclipse");
+        var changes = 0;
+        appearance.Changed += (_, _) => changes++;
+
+        appearance.OverridePreset(ThemePreset.Jade);
+
+        Assert.Same(ThemePreset.Jade, appearance.Preset);
+        Assert.Equal(1, changes);
+        Assert.Equal("eclipse", settings.GetValue(SettingKeys.UiTheme));
+        var header = new HeaderViewModel(appearance, settings, post: action => action());
+        Assert.Equal(["Jade"], header.Themes.Where(theme => theme.IsActive).Select(theme => theme.Label));
+
+        appearance.OverridePreset(null);
+
+        Assert.Same(ThemePreset.Eclipse, appearance.Preset);
+        Assert.Equal(2, changes);
+        Assert.Equal("eclipse", settings.GetValue(SettingKeys.UiTheme));
+    }
+
+    [Fact]
+    public void A_theme_choice_shows_the_background_the_line_and_five_dots_of_its_own_preset()
+    {
+        var preset = ThemePreset.Jade;
+
+        var choice = new ThemeChoiceViewModel(preset);
+
+        Assert.Equal(preset.Background, Colour(choice.Background));
+        Assert.Equal(
+            [preset.Primary.Main, preset.Secondary.Main, preset.Accent.Main, preset.Bullish, preset.Bearish],
+            choice.Dots.Select(Colour));
+        // The bar runs left to right through the same stops as the flowing lines of the theme.
+        var bar = Assert.IsAssignableFrom<ILinearGradientBrush>(choice.Bar);
+        Assert.Equal(new RelativePoint(0, 0.5, RelativeUnit.Relative), bar.StartPoint);
+        Assert.Equal(new RelativePoint(1, 0.5, RelativeUnit.Relative), bar.EndPoint);
+        Assert.Equal(
+            ThemeBuilder.AccentStops(preset).Select(stop => (stop.Offset, stop.Color)),
+            bar.GradientStops.Select(stop => (stop.Offset, stop.Color)));
+    }
+
+    [AvaloniaFact]
+    public void Both_theme_selectors_show_a_tile_for_every_theme_in_its_own_colours()
+    {
+        using var services = ShellApp.BuildServices(_info, _paths);
+        var main = services.GetRequiredService<MainViewModel>();
+        var window = new MainWindow { DataContext = main };
+        window.Show();
+        Dispatcher.UIThread.RunJobs();
+        var themeButton = window.GetVisualDescendants().OfType<Button>().Single(button => button.Name == "ThemeButton");
+        var selector = Assert.IsType<Flyout>(themeButton.Flyout);
+        selector.ShowAt(themeButton);
+        Dispatcher.UIThread.RunJobs();
+
+        // Read while the selector is open: a closed popup leaves its tiles without a data context.
+        var header = Assert.IsAssignableFrom<Control>(selector.Content).GetVisualDescendants().OfType<ThemeTileView>()
+            .Select(tile => (Assert.IsType<ThemeChoiceViewModel>(tile.DataContext).Label, Compact: tile.Classes.Contains("compact")))
+            .ToList();
+        selector.Hide();
+        main.SelectedNavItem = main.NavItems.Single(row => row.Title == "Settings");
+        Dispatcher.UIThread.RunJobs();
+        window.GetVisualDescendants().OfType<TabItem>().Single(item => Equals(item.Header, "Appearance")).IsSelected = true;
+        Dispatcher.UIThread.RunJobs();
+        var settings = window.GetVisualDescendants().OfType<ThemeTileView>().ToList();
+
+        string[] labels = ["Solar", "Glacier", "Jade", "Eclipse"];
+        Assert.Equal(labels, header.Select(tile => tile.Label));
+        Assert.Equal(labels, settings.Select(tile => Assert.IsType<ThemeChoiceViewModel>(tile.DataContext).Label));
+        Assert.All(header, tile => Assert.True(tile.Compact));
+        Assert.All(settings, tile => Assert.DoesNotContain("compact", tile.Classes));
+        // A tile shows its own theme, whichever theme is in use.
+        Assert.All(settings, tile =>
+        {
+            var choice = Assert.IsType<ThemeChoiceViewModel>(tile.DataContext);
+            Assert.Contains(tile.GetVisualDescendants().OfType<Border>(), border => border.Background is ISolidColorBrush fill && fill.Color == choice.Preset.Background);
+        });
+        window.Close();
+    }
+
+    [Fact]
     public void The_moving_background_needs_effects_on_and_motion_not_reduced()
     {
         using var services = ShellApp.BuildServices(_info, _paths);
@@ -201,6 +285,57 @@ public sealed class ShellLookTests : IDisposable
         main.Header.CancelEmergencyCommand.Execute(null);
         Dispatcher.UIThread.RunJobs();
         Assert.All(dialogs, dialog => Assert.False(dialog.IsVisible));
+        window.Close();
+    }
+
+    [AvaloniaFact]
+    public void A_press_on_a_theme_in_the_header_switches_the_theme_and_closes_the_selector()
+    {
+        using var services = ShellApp.BuildServices(_info, _paths);
+        var main = services.GetRequiredService<MainViewModel>();
+        var appearance = services.GetRequiredService<AppearanceState>();
+        var window = new MainWindow { DataContext = main };
+        window.Show();
+        Dispatcher.UIThread.RunJobs();
+        var themeButton = window.GetVisualDescendants().OfType<Button>().Single(button => button.Name == "ThemeButton");
+        var selector = Assert.IsType<Flyout>(themeButton.Flyout);
+        selector.ShowAt(themeButton);
+        Dispatcher.UIThread.RunJobs();
+
+        var jade = Assert.IsAssignableFrom<Control>(selector.Content)
+            .GetVisualDescendants()
+            .OfType<Button>()
+            .Single(button => AutomationProperties.GetName(button) == "Jade");
+        jade.Press();
+        Dispatcher.UIThread.RunJobs();
+
+        Assert.Same(ThemePreset.Jade, appearance.Preset);
+        Assert.Equal(["Jade"], main.Header.Themes.Where(theme => theme.IsActive).Select(theme => theme.Label));
+        Assert.False(selector.IsOpen);
+        window.Close();
+    }
+
+    [AvaloniaFact]
+    public void A_press_on_a_theme_on_the_settings_page_switches_the_theme()
+    {
+        using var services = ShellApp.BuildServices(_info, _paths);
+        var main = services.GetRequiredService<MainViewModel>();
+        var appearance = services.GetRequiredService<AppearanceState>();
+        var window = new MainWindow { DataContext = main };
+        window.Show();
+        main.SelectedNavItem = main.NavItems.Single(row => row.Title == "Settings");
+        Dispatcher.UIThread.RunJobs();
+        var tab = window.GetVisualDescendants().OfType<TabItem>().Single(item => Equals(item.Header, "Appearance"));
+        tab.IsSelected = true;
+        Dispatcher.UIThread.RunJobs();
+
+        var glacier = window.GetVisualDescendants()
+            .OfType<Button>()
+            .Single(button => button.Classes.Contains("themeTile") && AutomationProperties.GetName(button) == "Glacier");
+        glacier.Press();
+        Dispatcher.UIThread.RunJobs();
+
+        Assert.Same(ThemePreset.Glacier, appearance.Preset);
         window.Close();
     }
 
@@ -283,4 +418,6 @@ public sealed class ShellLookTests : IDisposable
         Assert.InRange(BlobField.Coverage(650, 350, 100), 0, 0.01);
         Assert.True(BlobField.Coverage(300, 350, 100) > BlobField.Coverage(400, 350, 100));
     }
+
+    private static Color Colour(IBrush brush) => Assert.IsAssignableFrom<ISolidColorBrush>(brush).Color;
 }

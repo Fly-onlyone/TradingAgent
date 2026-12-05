@@ -18,6 +18,9 @@ public enum MetricTone
     Warning,
     Error,
     Neutral,
+
+    /// <summary>The theme's highlight colour, for the one figure a page leads with. It means neither good nor bad.</summary>
+    Accent,
 }
 
 /// <summary>How a tile lays out its figure.</summary>
@@ -234,7 +237,10 @@ public sealed class MetricTile : TemplatedControl
 
     public IBrush? FlashBrush => _flashBrush;
 
-    /// <summary>The colour of the figure: the tone where the figure itself is good or bad news, else the text colour.</summary>
+    /// <summary>
+    /// The colour of the figure: the tone where the figure itself is good or bad news or is the page's
+    /// headline (<see cref="MetricTone.Accent"/>), else the text colour.
+    /// </summary>
     public IBrush? ValueBrush => _valueBrush;
 
     public Color ToneColor => _toneColor;
@@ -289,6 +295,7 @@ public sealed class MetricTile : TemplatedControl
             MetricTone.Warning => Find("WarningColor", Colors.Orange),
             MetricTone.Error => Find("ErrorColor", Colors.Red),
             MetricTone.Neutral => Find("TextSecondaryColor", Colors.Gray),
+            MetricTone.Accent => Find("AccentColor", Colors.Cyan),
             _ => Find("PrimaryColor", Colors.Orange),
         };
         // Tints of "neutral" are made from the grey of the theme, not from the text colour.
@@ -316,7 +323,8 @@ public sealed class MetricTile : TemplatedControl
             : Find("BearishColor", tint);
         SetAndRaise(FlashBrushProperty, ref _flashBrush, new ImmutableSolidColorBrush(ThemeBuilder.Alpha(flash, 0.12)));
 
-        var toned = Kind == MetricKind.Trend || (Kind == MetricKind.Delta && change is not (null or 0));
+        // The figure a page leads with carries the highlight in every kind of tile.
+        var toned = Kind == MetricKind.Trend || tone == MetricTone.Accent || (Kind == MetricKind.Delta && change is not (null or 0));
         SetAndRaise(ValueBrushProperty, ref _valueBrush, toned ? _toneBrush : new ImmutableSolidColorBrush(Find("TextPrimaryColor", Colors.White)));
 
         // The same number of layers, in the same order, as the shadow of a card at rest: a

@@ -14,6 +14,7 @@ namespace TradingAgent.App.Theme;
 public sealed class AppearanceState
 {
     private readonly ISettingsStore _settings;
+    private ThemePreset? _override;
 
     public AppearanceState(ISettingsStore settings)
     {
@@ -24,11 +25,27 @@ public sealed class AppearanceState
     /// <summary>Raised after any of the choices changed.</summary>
     public event EventHandler? Changed;
 
-    /// <summary>The chosen preset; Solar when the saved id is not one this version knows.</summary>
+    /// <summary>
+    /// The preset in use: the one set by <see cref="OverridePreset"/> if any, else the chosen one;
+    /// Solar when the saved id is not one this version knows.
+    /// </summary>
     public ThemePreset Preset
     {
-        get => ThemePreset.ById(_settings.GetValue(SettingKeys.UiTheme));
+        get => _override ?? ThemePreset.ById(_settings.GetValue(SettingKeys.UiTheme));
         set => Store(SettingKeys.UiTheme, value?.Id ?? ThemePreset.DefaultId);
+    }
+
+    /// <summary>
+    /// Shows a preset for this run only. Nothing is saved, so the owner's choice survives: the page
+    /// pictures use it to show every theme. Null takes the override back.
+    /// </summary>
+    /// <remarks>
+    /// While an override is set, a theme chosen with <see cref="Preset"/> is saved but not shown.
+    /// </remarks>
+    public void OverridePreset(ThemePreset? preset)
+    {
+        _override = preset;
+        Changed?.Invoke(this, EventArgs.Empty);
     }
 
     public bool EffectsEnabled

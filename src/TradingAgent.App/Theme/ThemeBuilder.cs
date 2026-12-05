@@ -335,6 +335,24 @@ public static class ThemeBuilder
         startPoint: new RelativePoint(0, 0, RelativeUnit.Relative),
         endPoint: new RelativePoint(1, 1, RelativeUnit.Relative));
 
-    private static ImmutableGradientStop[] AccentStops(ThemePreset preset) =>
-        [.. preset.GradientAccent.Select(stop => new ImmutableGradientStop(stop.Offset, stop.Color))];
+    /// <summary>
+    /// The stops of the flowing line on cards, the header and dialogs: the three colours of the theme
+    /// between two of primary's dark tone.
+    /// </summary>
+    /// <remarks>
+    /// The line is drawn twice as wide as its box and slides, so it must end in the colour it starts
+    /// with or a seam would pass. The theme selector draws its tiles from these same stops.
+    /// </remarks>
+    public static ImmutableGradientStop[] AccentStops(ThemePreset preset)
+    {
+        ArgumentNullException.ThrowIfNull(preset);
+        return
+        [
+            new(0, preset.Primary.Dark),
+            new(0.25, preset.Primary.Main),
+            new(0.5, preset.Secondary.Main),
+            new(0.75, preset.Accent.Main),
+            new(1, preset.Primary.Dark),
+        ];
+    }
 }

@@ -84,7 +84,7 @@
                       Height="3"
                       MaxWidth="88"
                       CornerRadius="3,3,0,0"
-                      Background="{DynamicResource PrimaryBrush}"
+                      Background="{DynamicResource SecondaryBrush}"
                       RenderTransform="scaleX(0)">
                 <Border.Transitions>
                   <Transitions>
@@ -97,8 +97,9 @@
         </Border>
       </ControlTemplate>
     </Setter>
+    <!-- The light tone for the label: the main tone of secondary is under 4.5:1 on the paper of three of the four themes. -->
     <Style Selector="^:selected">
-      <Setter Property="Foreground" Value="{DynamicResource PrimaryBrush}" />
+      <Setter Property="Foreground" Value="{DynamicResource SecondaryLightBrush}" />
       <Style Selector="^ /template/ Border#PART_SelectedPipe">
         <Setter Property="RenderTransform" Value="scaleX(1)" />
       </Style>

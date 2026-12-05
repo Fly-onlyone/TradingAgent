@@ -25,17 +25,24 @@ public sealed record GlassShape(
 /// <summary>How many colour blobs drift behind the window and how long one round takes, in seconds.</summary>
 public sealed record BlobMotion(int Count, double CycleMin, double CycleMax);
 
-/// <summary>One colour stop of a gradient; the offset runs from 0 to 1.</summary>
-public readonly record struct ColorStop(Color Color, double Offset);
-
 /// <summary>
 /// One look of the app: colours, corner radius, glass strength and background motion. The four presets
-/// are the theme presets of the previous UI, value for value.
+/// are the theme presets of the previous UI, except for their secondary and accent colours.
 /// </summary>
 /// <remarks>
+/// <para>
+/// Each of the three brand colours has a role: primary for actions and what is selected, secondary
+/// for the agent and for information, accent for a highlight. The previous UI's secondary and
+/// accent were near twins of primary (Glacier's three were all blues) or of a colour that means
+/// something (Solar's accent was its warning amber). They were replaced so the three can be told
+/// apart, and so a highlight never reads as good or bad news: the tests keep them 30° apart on the
+/// colour wheel, and secondary and accent 25° from success, error, warning, info, rise and fall.
+/// </para>
+/// <para>
 /// Only what the previous UI really used is here. Its presets also held page spacing, elevation
 /// shadows and per-theme animation timings that nothing read; they are left out so nobody tunes a
 /// value that changes nothing.
+/// </para>
 /// </remarks>
 public sealed record ThemePreset
 {
@@ -103,9 +110,6 @@ public sealed record ThemePreset
     /// <summary>Opacity of the primary colour glowing inside a card.</summary>
     public required double SectionGlowOpacity { get; init; }
 
-    /// <summary>The left-to-right gradient of accent lines. It is drawn twice as wide as its box so it can flow.</summary>
-    public required IReadOnlyList<ColorStop> GradientAccent { get; init; }
-
     public required GlassShape Glass { get; init; }
 
     public required BlobMotion Blobs { get; init; }
@@ -115,8 +119,8 @@ public sealed record ThemePreset
         Id = "solar",
         Label = "Solar",
         Primary = Tone.Of("#F97316", "#FB923C", "#EA580C"),
-        Secondary = Tone.Of("#8B5CF6", "#A78BFA", "#7C3AED"),
-        Accent = Tone.Of("#FBBF24", "#FCD34D", "#F59E0B", "#000000"),
+        Secondary = Tone.Of("#8B5CF6", "#A78BFA", "#7C3AED", "#000000"),
+        Accent = Tone.Of("#22D3EE", "#67E8F9", "#06B6D4", "#000000"),
         Background = Color.Parse("#211B14"),
         Paper = Color.Parse("#332818"),
         TextPrimary = Color.Parse("#F8FAFC"),
@@ -146,7 +150,6 @@ public sealed record ThemePreset
         StatusBusy = Color.Parse("#EF4444"),
         CardTintOpacity = 0.08,
         SectionGlowOpacity = 0.18,
-        GradientAccent = Stops(("#DC2626", 0), ("#F97316", 0.25), ("#FBBF24", 0.5), ("#F97316", 0.75), ("#DC2626", 1)),
         Glass = new GlassShape(8, 16, 28, 0.65, 0.55, 0.85, 0.82),
         Blobs = new BlobMotion(4, 18, 25),
     };
@@ -156,8 +159,8 @@ public sealed record ThemePreset
         Id = "glacier",
         Label = "Glacier",
         Primary = Tone.Of("#00BCD4", "#26C6DA", "#0097A7"),
-        Secondary = Tone.Of("#0EA5E9", "#38BDF8", "#0284C7"),
-        Accent = Tone.Of("#818CF8", "#A5B4FC", "#6366F1"),
+        Secondary = Tone.Of("#8B5CF6", "#A78BFA", "#7C3AED", "#000000"),
+        Accent = Tone.Of("#E879F9", "#F0ABFC", "#D946EF", "#000000"),
         Background = Color.Parse("#111A2E"),
         Paper = Color.Parse("#1A2538"),
         TextPrimary = Color.Parse("#F0F6FF"),
@@ -187,7 +190,6 @@ public sealed record ThemePreset
         StatusBusy = Color.Parse("#F43F5E"),
         CardTintOpacity = 0.07,
         SectionGlowOpacity = 0.18,
-        GradientAccent = Stops(("#0891B2", 0), ("#06B6D4", 0.2), ("#38BDF8", 0.5), ("#818CF8", 0.8), ("#0891B2", 1)),
         Glass = new GlassShape(6, 20, 32, 0.55, 0.45, 0.82, 0.78),
         Blobs = new BlobMotion(3, 25, 35),
     };
@@ -197,8 +199,8 @@ public sealed record ThemePreset
         Id = "jade",
         Label = "Jade",
         Primary = Tone.Of("#10B981", "#34D399", "#059669"),
-        Secondary = Tone.Of("#14B8A6", "#2DD4BF", "#0D9488"),
-        Accent = Tone.Of("#F59E0B", "#FBBF24", "#D97706", "#000000"),
+        Secondary = Tone.Of("#A855F7", "#C084FC", "#9333EA", "#000000"),
+        Accent = Tone.Of("#F472B6", "#F9A8D4", "#EC4899", "#000000"),
         Background = Color.Parse("#101D19"),
         Paper = Color.Parse("#1A2822"),
         TextPrimary = Color.Parse("#F0FFF8"),
@@ -228,7 +230,6 @@ public sealed record ThemePreset
         StatusBusy = Color.Parse("#EF4444"),
         CardTintOpacity = 0.07,
         SectionGlowOpacity = 0.18,
-        GradientAccent = Stops(("#047857", 0), ("#10B981", 0.25), ("#34D399", 0.5), ("#2DD4BF", 0.75), ("#047857", 1)),
         Glass = new GlassShape(10, 14, 26, 0.6, 0.5, 0.84, 0.8),
         Blobs = new BlobMotion(5, 20, 28),
     };
@@ -238,8 +239,8 @@ public sealed record ThemePreset
         Id = "eclipse",
         Label = "Eclipse",
         Primary = Tone.Of("#8B5CF6", "#A78BFA", "#7C3AED"),
-        Secondary = Tone.Of("#EC4899", "#F472B6", "#DB2777"),
-        Accent = Tone.Of("#06B6D4", "#22D3EE", "#0891B2"),
+        Secondary = Tone.Of("#D946EF", "#E879F9", "#C026D3", "#000000"),
+        Accent = Tone.Of("#06B6D4", "#22D3EE", "#0891B2", "#000000"),
         Background = Color.Parse("#161024"),
         Paper = Color.Parse("#231D32"),
         TextPrimary = Color.Parse("#F5F0FF"),
@@ -269,7 +270,6 @@ public sealed record ThemePreset
         StatusBusy = Color.Parse("#F43F5E"),
         CardTintOpacity = 0.08,
         SectionGlowOpacity = 0.20,
-        GradientAccent = Stops(("#6D28D9", 0), ("#8B5CF6", 0.2), ("#EC4899", 0.5), ("#F472B6", 0.8), ("#6D28D9", 1)),
         Glass = new GlassShape(14, 20, 34, 0.5, 0.4, 0.8, 0.76),
         Blobs = new BlobMotion(4, 22, 30),
     };
@@ -282,7 +282,4 @@ public sealed record ThemePreset
         All.FirstOrDefault(preset => string.Equals(preset.Id, id, StringComparison.OrdinalIgnoreCase)) ?? Solar;
 
     private static Color[] Colors(params string[] hex) => [.. hex.Select(Color.Parse)];
-
-    private static ColorStop[] Stops(params (string Hex, double Offset)[] stops) =>
-        [.. stops.Select(stop => new ColorStop(Color.Parse(stop.Hex), stop.Offset))];
 }
