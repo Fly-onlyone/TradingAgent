@@ -2,6 +2,7 @@ using System.Globalization;
 using Microsoft.Extensions.Logging;
 using TradingAgent.Agent.Knowledge;
 using TradingAgent.Core.Hosting;
+using TradingAgent.Core.Memory;
 using TradingAgent.Data.Trading;
 using TradingAgent.Exchange.Okx;
 
@@ -16,15 +17,34 @@ namespace TradingAgent.Agent.Orders;
 /// position and the app needs it per order. It leaves out fees and funding, so it is close to, not
 /// equal to, what OKX shows. What it cannot work out it leaves empty: a spot sale of coins bought
 /// before the app existed, and inverse contracts, whose value is not in the quote currency.
+/// <para>
+/// When the closing order was placed from a chat, the chat is handed to automatic memory saving with
+/// the lesson (<see cref="IMemoryAutoSave.RequestForTrade"/>). An order a scheduled task placed, or
+/// one OKX made itself (a stop that triggered), hands over nothing: only a trade the user took part
+/// in says something about the user. And only a trade that closed within <see cref="AskWithin"/>:
+/// when the user deletes the trade lessons on the Admin page, the next pass writes every lesson
+/// again, and without the limit each of them would cost a model call.
+/// </para>
 /// </remarks>
 public sealed partial class TradeLearner(
     TradeRepository trades,
     IOkxReader okx,
     EmbeddingIndexer indexer,
     TimeProvider time,
-    ILogger<TradeLearner> logger)
+    ILogger<TradeLearner> logger,
+    IMemoryAutoSave? autoSave = null)
     : IBackgroundService, IDisposable
 {
+    /// <summary>
+    /// How long after a trade closed its chat is still handed to automatic memory saving.
+    /// </summary>
+    /// <remarks>
+    /// A lesson is written within minutes of the close, so a day is generous: it covers a night the
+    /// app was not running. A lesson written later than that is a lesson written again, after the
+    /// user deleted the trade lessons, and says nothing new about the user.
+    /// </remarks>
+    public static readonly TimeSpan AskWithin = TimeSpan.FromHours(24);
+
     private static readonly TimeSpan _interval = TimeSpan.FromMinutes(5);
     private CancellationTokenSource? _stop;
     private Task? _loop;
@@ -144,12 +164,21 @@ public sealed partial class TradeLearner(
         }
 
         var lessons = 0;
+        var askedSince = time.GetUtcNow().Subtract(AskWithin).ToUnixTimeMilliseconds();
         foreach (var result in Compute(fills, symbol => IsDerivative(symbol) ? contracts.GetValueOrDefault(symbol) : 1))
         {
             trades.SetResult(result);
-            if (trades.InsertLesson(result, Summarize(result), Context(result)))
+            var summary = Summarize(result);
+            if (trades.InsertLesson(result, summary, Context(result)))
             {
                 lessons++;
+                // Only for a lesson written now, and only for a trade that closed lately: a lesson of
+                // an old trade is one written again after the lessons were deleted, and a pass that
+                // writes hundreds of those must not ask the model hundreds of times.
+                if (autoSave is not null && result.ClosedAt >= askedSince && trades.ChatOfOrder(result.OrderId) is { } chat)
+                {
+                    autoSave.RequestForTrade(chat, summary);
+                }
             }
         }
 

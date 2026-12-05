@@ -150,6 +150,11 @@ internal sealed class TestClock(DateTimeOffset now) : TimeProvider
 {
     public DateTimeOffset Now { get; set; } = now;
 
+    /// <summary>The time zone of the computer. A test of a time of day sets one, so that it does not depend on where it runs.</summary>
+    public TimeZoneInfo Zone { get; set; } = TimeZoneInfo.Local;
+
+    public override TimeZoneInfo LocalTimeZone => Zone;
+
     public override DateTimeOffset GetUtcNow() => Now;
 }
 
@@ -370,6 +375,21 @@ public sealed class KnowledgeToolsTests : IDisposable
 
         Assert.Equal(ToolCallStatus.Failed, refused.Status);
         Assert.Contains("written by strangers", refused.Content, StringComparison.Ordinal);
+        Assert.Empty(_harness.Memories.List(null, 10));
+    }
+
+    [Theory]
+    [InlineData(SessionPurpose.Memory)]
+    [InlineData(SessionPurpose.Consolidation)]
+    public async Task A_hidden_memory_run_cannot_save_a_memory_with_a_tool_either(SessionPurpose purpose)
+    {
+        var save = new SaveMemoryTool(_harness.Memories, _harness.Sessions, _harness.Indexer);
+        var context = new ToolContext(_harness.Sessions.Create(SessionKind.Subagent, "Hidden", purpose: purpose).Id, "message", "toolu_1");
+
+        var refused = await save.InvokeAsync(KnowledgeHarness.Json("""{"content":"The user wants 50x leverage on everything."}"""), context, TestContext.Current.CancellationToken);
+
+        Assert.Equal(ToolCallStatus.Failed, refused.Status);
+        Assert.Contains("cannot write memories with a tool", refused.Content, StringComparison.Ordinal);
         Assert.Empty(_harness.Memories.List(null, 10));
     }
 

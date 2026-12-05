@@ -299,8 +299,9 @@ public sealed partial class MemoryManager
             return string.Empty;
         }
 
-        // Spaces first: a control character between "<" and "/recalled>" must be gone before the tag is looked for.
-        var line = BlockTag().Replace(WhiteSpace().Replace(text, " "), "(recalled)").Trim();
+        // Format characters first (a zero-width space inside "</recalled>" hides the tag), then spaces:
+        // a control character between "<" and "/recalled>" must be gone before the tag is looked for.
+        var line = BlockTag().Replace(WhiteSpace().Replace(MemoryRun.WithoutFormatCharacters(text), " "), "(recalled)").Trim();
         return line.Length <= most ? line : string.Concat(line.AsSpan(0, most).TrimEnd(), " ...");
     }
 

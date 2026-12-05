@@ -6,10 +6,12 @@
              x:Class="TradingAgent.App.Views.MemoryView"
              x:DataType="vm:MemoryViewModel">
 
-  <Grid RowDefinitions="Auto,*">
+  <Grid RowDefinitions="Auto,Auto,*">
     <c:SectionHeader Title="Memory" Subtitle="What the agent remembers about you and your trading, from one conversation to the next" />
+    <TextBlock Grid.Row="1" Classes="body2" Margin="0,0,0,12" Text="{Binding NewSummary}"
+               IsVisible="{Binding NewSummary, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
 
-    <Grid Grid.Row="1" ColumnDefinitions="*,380" ColumnSpacing="24">
+    <Grid Grid.Row="2" ColumnDefinitions="*,380" ColumnSpacing="24">
 
       <c:Card Padding="16" m:Enter.Kind="Reveal">
         <Grid RowDefinitions="Auto,*">
@@ -29,11 +31,12 @@
                 <DataTemplate x:DataType="vm:MemoryItemViewModel">
                   <StackPanel Spacing="6">
                     <StackPanel Orientation="Horizontal" Spacing="10">
+                      <c:Chip Classes="small primary" Content="new" IsVisible="{Binding IsNew}" />
                       <c:Chip Classes="outlined small primary" Content="{Binding Category}" />
                       <PathIcon Width="14" Height="14" VerticalAlignment="Center" Foreground="{DynamicResource PrimaryBrush}"
                                 Data="{StaticResource IconPushPin}" IsVisible="{Binding Pinned}" />
                       <TextBlock Classes="caption secondary" VerticalAlignment="Center" Text="{Binding Line}" />
-                      <TextBlock Classes="caption secondary" VerticalAlignment="Center" Text="{Binding Origin, StringFormat='from {0}'}" />
+                      <TextBlock Classes="caption secondary" VerticalAlignment="Center" Text="{Binding Origin}" />
                     </StackPanel>
                     <TextBlock Classes="body2" TextWrapping="Wrap" Text="{Binding Content}" />
                   </StackPanel>

@@ -8,6 +8,7 @@ using CommunityToolkit.Mvvm.Input;
 using TradingAgent.Agent.Runs;
 using TradingAgent.Agent.Tools;
 using TradingAgent.Core.Agent;
+using TradingAgent.Core.Memory;
 using TradingAgent.Core.Settings;
 using TradingAgent.Data.Agent;
 
@@ -211,6 +212,7 @@ internal sealed partial class ChatViewModel : PageViewModel, IDisposable
     private readonly AgentRunner _runner;
     private readonly QuestionBroker _questions;
     private readonly ISettingsStore? _settings;
+    private readonly IMemoryAutoSave? _autoSave;
     private readonly TimeProvider _time;
     private readonly Action<Action> _post;
     private readonly IAgentEventSubscription _subscription;
@@ -229,6 +231,7 @@ internal sealed partial class ChatViewModel : PageViewModel, IDisposable
     /// <param name="post">Runs an action on the screen's thread; the dispatcher when null.</param>
     /// <param name="settings">Where the effort level is kept; without it the level cannot be changed here.</param>
     /// <param name="time">Tells today from yesterday in the list of chats; the system clock when null.</param>
+    /// <param name="autoSave">Told when the user leaves a chat, so that it is read for memories now; nobody is told when null.</param>
     public ChatViewModel(
         AgentSessionRepository sessions,
         SessionMessageRepository messages,
@@ -237,13 +240,15 @@ internal sealed partial class ChatViewModel : PageViewModel, IDisposable
         IAgentEvents events,
         Action<Action>? post = null,
         ISettingsStore? settings = null,
-        TimeProvider? time = null)
+        TimeProvider? time = null,
+        IMemoryAutoSave? autoSave = null)
     {
         _sessions = sessions;
         _messages = messages;
         _runner = runner;
         _questions = questions;
         _settings = settings;
+        _autoSave = autoSave;
         _time = time ?? TimeProvider.System;
         _post = post ?? (action => Dispatcher.UIThread.Post(action));
         _subscription = events.Subscribe();
@@ -561,6 +566,17 @@ internal sealed partial class ChatViewModel : PageViewModel, IDisposable
     private bool CanSend() => !string.IsNullOrWhiteSpace(Draft) && (!IsRunning || HasQuestion);
 
     private bool CanDelete() => SelectedSession is not null && !IsRunning;
+
+    partial void OnSelectedSessionChanged(SessionItemViewModel? oldValue, SessionItemViewModel? newValue)
+    {
+        // The user left a chat: a good moment to read it for memories, without waiting for it to go
+        // quiet. Only asked here. Whether there is anything to read, and whether the session is a chat
+        // at all, is for the saver to find out; a chat that was just deleted is simply not found.
+        if (oldValue is not null && oldValue.Id != newValue?.Id)
+        {
+            _autoSave?.Request(oldValue.Id);
+        }
+    }
 
     partial void OnSelectedSessionChanged(SessionItemViewModel? value)
     {

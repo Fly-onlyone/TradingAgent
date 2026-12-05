@@ -194,13 +194,73 @@ public sealed class PagesTests : IDisposable
     public void A_memory_says_who_wrote_it_in_plain_words()
     {
         Assert.Equal(
-            ["you", "the agent, in a chat", "a closed trade", "saved automatically", "the memory provider", "a scheduled task", "nightly tidy-up"],
+            ["written by you", "written by the agent in a chat", "saved after a closed trade", "saved automatically from a chat", "the memory provider", "a scheduled task", "merged from older memories"],
             Enum.GetValues<MemoryOrigin>().Select(MemoryItemViewModel.OriginWords));
 
         _pages.Memories.Add("general", "Written by the nightly job.", MemoryOrigin.Consolidation);
         var item = Assert.Single(Memory().Items);
-        Assert.Equal("nightly tidy-up", item.Origin);
-        Assert.Contains("Source: nightly tidy-up.", item.Detail, StringComparison.Ordinal);
+        Assert.Equal("merged from older memories", item.Origin);
+        Assert.Contains("Source: merged from older memories.", item.Detail, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task A_memory_not_seen_yet_is_new_for_the_visit_and_not_at_the_next_one()
+    {
+        _pages.Memories.Add("general", "Typed by the user.", MemoryOrigin.User);
+        _pages.Memories.Add("preference", "Saved from a chat.", MemoryOrigin.Auto);
+        _pages.Memories.Add("lesson", "Saved after a trade.", MemoryOrigin.Trade);
+        var page = Memory();
+        Assert.Equal(string.Empty, page.NewSummary);
+
+        page.Activate();
+        await page.SeenSettled;
+
+        Assert.Equal("2 new since you last looked", page.NewSummary);
+        Assert.Equal(["Saved after a trade.", "Saved from a chat."], page.Items.Where(item => item.IsNew).Select(item => item.Content));
+        Assert.All(_pages.Memories.List(null, 10), memory => Assert.NotNull(_pages.Memories.Get(memory.Id)!.SeenAt));
+
+        // A change during the visit does not take the mark away.
+        page.Query = " ";
+        Assert.Equal(2, page.Items.Count(item => item.IsNew));
+
+        page.Deactivate();
+        page.Activate();
+        Assert.Equal(string.Empty, page.NewSummary);
+        Assert.DoesNotContain(page.Items, item => item.IsNew);
+    }
+
+    [Fact]
+    public async Task A_memory_hidden_by_the_filter_stays_new_until_it_is_shown()
+    {
+        _pages.Memories.Add("preference", "Saved from a chat.", MemoryOrigin.Auto);
+        var page = Memory();
+        page.Filter = "lesson";
+        page.Activate();
+        await page.SeenSettled;
+
+        Assert.Equal("1 new since you last looked", page.NewSummary);
+        Assert.Empty(page.Items);
+        Assert.Single(_pages.Memories.List(null, 10), memory => memory.SeenAt is null);
+
+        page.Filter = MemoryViewModel.AllCategories;
+        await page.SeenSettled;
+        Assert.True(Assert.Single(page.Items).IsNew);
+        Assert.DoesNotContain(_pages.Memories.List(null, 10), memory => memory.SeenAt is null);
+    }
+
+    [Fact]
+    public void A_replaced_memory_says_what_took_its_place()
+    {
+        var old = _pages.Memories.Add("preference", "The user trades spot only.", MemoryOrigin.AgentChat);
+        var better = _pages.Memories.Add("preference", new string('x', 100), MemoryOrigin.Consolidation);
+        _pages.Memories.MarkReplaced(old.Id, better.Id);
+        var page = Memory();
+
+        page.Filter = MemoryViewModel.ReplacedFilter;
+
+        var row = Assert.Single(page.Items);
+        Assert.Equal(new string('x', 80) + "…", row.ReplacedByText);
+        Assert.Contains($"by: “{new string('x', 80)}…”", row.Detail, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -288,6 +348,44 @@ public sealed class PagesTests : IDisposable
 
         Assert.Equal(MemoryGuard.Instruction, page.Message);
         Assert.Equal("The user trades spot only.", _pages.Memories.Get(stored.Id)!.Content);
+    }
+
+    [Fact]
+    public async Task A_memory_the_user_edits_on_the_page_is_written_by_the_user_afterwards()
+    {
+        var stored = _pages.Memories.Add("general", "The user trades spot.", MemoryOrigin.Auto);
+        var page = Memory();
+        page.Selected = Assert.Single(page.Items);
+        Assert.Equal("saved automatically from a chat", page.Selected.Origin);
+        page.Content = "The user trades spot and swaps.";
+
+        page.Save();
+        await page.Settled;
+
+        Assert.Equal(MemoryOrigin.User, _pages.Memories.Get(stored.Id)!.Origin);
+        Assert.Equal((string.Empty, "written by you"), (page.Message, Assert.Single(page.Items).Origin));
+    }
+
+    [Fact]
+    public async Task An_edit_of_a_memory_replaced_meanwhile_is_not_saved_and_the_page_says_so()
+    {
+        var old = _pages.Memories.Add("general", "The user trades spot.", MemoryOrigin.Auto);
+        var merged = _pages.Memories.Add("general", "The user trades spot only.", MemoryOrigin.Consolidation);
+        var page = Memory();
+        page.Selected = page.Items.Single(item => item.Source.Id == old.Id);
+        page.Content = "The user trades spot and swaps.";
+
+        // The nightly tidy-up runs while the user types.
+        Assert.True(_pages.Memories.MarkReplaced(old.Id, merged.Id));
+        page.Save();
+        await page.Settled;
+
+        Assert.Equal(MemoryViewModel.NotSaved, page.Message);
+        var kept = _pages.Memories.Get(old.Id)!;
+        Assert.Equal(("The user trades spot.", MemoryOrigin.Auto), (kept.Content, kept.Origin));
+        // The text stays in the form, and the list shows what is there now.
+        Assert.Equal("The user trades spot and swaps.", page.Content);
+        Assert.DoesNotContain(page.Items, item => item.Source.Id == old.Id);
     }
 
     [Fact]

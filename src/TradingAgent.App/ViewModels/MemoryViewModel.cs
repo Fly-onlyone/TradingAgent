@@ -9,9 +9,25 @@ using TradingAgent.Data.Knowledge;
 namespace TradingAgent.App.ViewModels;
 
 /// <summary>One memory in the list.</summary>
-internal sealed class MemoryItemViewModel(Memory memory)
+internal sealed class MemoryItemViewModel(Memory memory, bool isNew = false, string? replacedByText = null)
 {
+    /// <summary>How much of the replacing memory the details quote.</summary>
+    private const int ReplacementQuote = 80;
+
     public Memory Source { get; } = memory;
+
+    /// <summary>True while the user has not seen the memory on this page. It stays true for the whole visit.</summary>
+    public bool IsNew { get; } = isNew;
+
+    /// <summary>The start of the memory that took this one's place, or null when it is unknown or was deleted.</summary>
+    public string? ReplacedByText { get; } = replacedByText is null ? null : Quote(replacedByText);
+
+    /// <summary>The first words of a text, cut at <see cref="ReplacementQuote"/> characters.</summary>
+    public static string Quote(string text)
+    {
+        var flat = string.Join(' ', text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+        return flat.Length <= ReplacementQuote ? flat : flat[..ReplacementQuote].TrimEnd() + "…";
+    }
 
     public string Category => Source.Category;
 
@@ -30,19 +46,21 @@ internal sealed class MemoryItemViewModel(Memory memory)
     /// <summary>Everything the list line leaves out, for the details.</summary>
     public string Detail =>
         Source.ReplacedAt is { } replaced
-            ? $"Source: {Origin}. Last changed {When}. Replaced {Display.Time(replaced)}."
+            ? $"Source: {Origin}. Last changed {When}. Replaced {Display.Time(replaced)}{ReplacedBySentence}"
             : $"Source: {Origin}. Last changed {When}.";
+
+    private string ReplacedBySentence => ReplacedByText is null ? "." : $" by: “{ReplacedByText}”";
 
     /// <summary>The one place that says who wrote a memory; the list line and the details use it.</summary>
     public static string OriginWords(MemoryOrigin origin) => origin switch
     {
-        MemoryOrigin.User => "you",
-        MemoryOrigin.AgentChat => "the agent, in a chat",
-        MemoryOrigin.Trade => "a closed trade",
-        MemoryOrigin.Auto => "saved automatically",
+        MemoryOrigin.User => "written by you",
+        MemoryOrigin.AgentChat => "written by the agent in a chat",
+        MemoryOrigin.Trade => "saved after a closed trade",
+        MemoryOrigin.Auto => "saved automatically from a chat",
         MemoryOrigin.Provider => "the memory provider",
         MemoryOrigin.Task => "a scheduled task",
-        MemoryOrigin.Consolidation => "nightly tidy-up",
+        MemoryOrigin.Consolidation => "merged from older memories",
         _ => "unknown",
     };
 }
@@ -55,6 +73,10 @@ internal sealed partial class MemoryViewModel : PageViewModel
     /// <summary>The filter that shows the memories another one replaced, instead of a category.</summary>
     public const string ReplacedFilter = "replaced";
 
+    /// <summary>What the page says when an edit found its memory replaced or gone.</summary>
+    public const string NotSaved =
+        "Not saved: this memory was replaced or removed while you were editing it. Your text is still in the form; add it as a new memory if you want to keep it.";
+
     private const int ListLimit = 300;
 
     private readonly MemoryRepository _memories;
@@ -62,6 +84,8 @@ internal sealed partial class MemoryViewModel : PageViewModel
     private readonly EmbeddingIndexer _indexer;
     private readonly Action<Action> _post;
     private int _version;
+    private bool _active;
+    private HashSet<string> _newThisVisit = [];
 
     public MemoryViewModel(MemoryRepository memories, KnowledgeSearch search, EmbeddingIndexer indexer, Action<Action>? post = null)
     {
@@ -82,6 +106,13 @@ internal sealed partial class MemoryViewModel : PageViewModel
 
     /// <summary>The latest refresh of the list. A search runs off the UI thread; a test waits for this.</summary>
     public Task Settled { get; private set; } = Task.CompletedTask;
+
+    /// <summary>Completes when the memories shown as new were written down as seen. A test waits for this.</summary>
+    public Task SeenSettled { get; private set; } = Task.CompletedTask;
+
+    /// <summary>How many memories the user had not seen when the page was opened, for example "3 new since you last looked". Empty when none.</summary>
+    [ObservableProperty]
+    public partial string NewSummary { get; set; } = string.Empty;
 
     /// <summary>Words to look for. Empty lists the newest.</summary>
     [ObservableProperty]
@@ -123,7 +154,19 @@ internal sealed partial class MemoryViewModel : PageViewModel
         ? "A memory that another one replaced waits here until you restore it."
         : "The agent saves memories by itself while you talk. You can also write one on the right.";
 
-    public override void Activate() => Reload();
+    /// <summary>
+    /// A visit starts: the memories not seen yet are remembered as the new ones of this visit. They keep
+    /// their mark until the next visit, although showing them marks them as seen at once.
+    /// </summary>
+    public override void Activate()
+    {
+        _active = true;
+        _newThisVisit = [.. _memories.List(null, ListLimit).Where(memory => memory.SeenAt is null).Select(memory => memory.Id)];
+        NewSummary = _newThisVisit.Count == 0 ? string.Empty : $"{_newThisVisit.Count} new since you last looked";
+        Reload();
+    }
+
+    public override void Deactivate() => _active = false;
 
     /// <summary>Saves the form as a new memory.</summary>
     [RelayCommand(CanExecute = nameof(CanAdd))]
@@ -147,15 +190,21 @@ internal sealed partial class MemoryViewModel : PageViewModel
         Reload();
     }
 
-    /// <summary>Saves the form over the chosen memory.</summary>
+    /// <summary>Saves the form over the chosen memory. The memory is the user's own from then on.</summary>
+    /// <remarks>
+    /// The nightly tidy-up or the agent may have replaced or deleted the memory while the user typed.
+    /// Then nothing is saved and the page says so: the text stays in the form, so that it can be added
+    /// as a new memory, and the list is read again, so that it shows what is there now.
+    /// </remarks>
     [RelayCommand(CanExecute = nameof(CanSave))]
     public void Save()
     {
         if (Selected is { } item)
         {
+            bool saved;
             try
             {
-                _memories.Update(item.Source.Id, Category, Content);
+                saved = _memories.Update(item.Source.Id, Category, Content, MemoryEditor.User);
             }
             catch (MemoryRefusedException ex)
             {
@@ -163,8 +212,12 @@ internal sealed partial class MemoryViewModel : PageViewModel
                 return;
             }
 
-            Message = string.Empty;
-            _indexer.Request();
+            Message = saved ? string.Empty : NotSaved;
+            if (saved)
+            {
+                _indexer.Request();
+            }
+
             Reload();
         }
     }
@@ -252,7 +305,7 @@ internal sealed partial class MemoryViewModel : PageViewModel
         {
             var replaced = _memories.ListReplaced(ListLimit)
                 .Where(memory => string.IsNullOrWhiteSpace(Query) || memory.Content.Contains(Query.Trim(), StringComparison.OrdinalIgnoreCase));
-            Show([.. replaced]);
+            Show([.. replaced], withReplacement: true);
             return Task.CompletedTask;
         }
 
@@ -294,14 +347,35 @@ internal sealed partial class MemoryViewModel : PageViewModel
         return found;
     }
 
-    private void Show(IReadOnlyList<Memory> found)
+    /// <summary>
+    /// Writes down that the new memories on the list were seen. Only while the page is open: building the
+    /// page at start-up shows nothing to the user. The write runs off the UI thread.
+    /// </summary>
+    private void MarkShownAsSeen()
+    {
+        if (!_active)
+        {
+            return;
+        }
+
+        var ids = Items.Where(item => item.Source.SeenAt is null).Select(item => item.Source.Id).ToList();
+        if (ids.Count > 0)
+        {
+            SeenSettled = Task.Run(() => _memories.MarkSeen(ids));
+        }
+    }
+
+    private void Show(IReadOnlyList<Memory> found, bool withReplacement = false)
     {
         var keep = Selected?.Source.Id;
         Items.Clear();
         foreach (var memory in found)
         {
-            Items.Add(new MemoryItemViewModel(memory));
+            var replacement = withReplacement && memory.ReplacedBy is { } by ? _memories.Get(by)?.Content : null;
+            Items.Add(new MemoryItemViewModel(memory, memory.SeenAt is null || _newThisVisit.Contains(memory.Id), replacement));
         }
+
+        MarkShownAsSeen();
 
         var noun = ShowingReplaced ? "replaced memor" : "memor";
         Count = Items.Count == 1 ? $"1 {noun}y" : $"{Items.Count} {noun}ies";

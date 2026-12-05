@@ -39,6 +39,10 @@ sentence ("BTC-USDT long closed with a profit of 2 % (10) after 5 hours. Entry 5
 No model writes it. The agent finds lessons with `search_knowledge`
 ([[Knowledge and Search]]).
 
+When the closing order was placed from a chat, the learner hands that chat and the sentence to
+automatic memory saving, which may write a memory of origin `trade` from them. An order a scheduled
+task placed, or one OKX made itself (a stop that triggered), hands over nothing.
+
 ## Patterns
 
 `PatternMiner` (off by default, Settings) counts on the last 300 one-hour bars of each chosen

@@ -704,7 +704,17 @@ public sealed partial class KnowledgeSearch(
         return chosen;
     }
 
-    private static HashSet<string> WordsOf(string text)
+    /// <summary>
+    /// How alike two texts are, between zero and one: the share of words they have in common (Jaccard).
+    /// The measure <see cref="Diversify"/> chooses by; one for texts that hold the same words.
+    /// </summary>
+    internal static double Likeness(string one, string other) => Jaccard(WordsOf(one), WordsOf(other));
+
+    /// <summary>
+    /// The different words of a text, in lower case: every run of letters and digits. The splitter
+    /// behind <see cref="Likeness"/>, for a caller that must compare the same way.
+    /// </summary>
+    internal static HashSet<string> WordsOf(string text)
     {
         var words = new HashSet<string>(StringComparer.Ordinal);
         var start = -1;

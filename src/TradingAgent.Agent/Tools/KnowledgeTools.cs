@@ -66,11 +66,20 @@ internal static class ToolArgs
 /// the session is for, not by its prompt. A strategy import and a strategy discovery read pages
 /// written by strangers: a sentence on such a page must not become something the agent "remembers"
 /// about the user. Those runs are refused, whatever the page tells the model.
+/// <para>
+/// The hidden runs of automatic saving and of the nightly consolidation are refused as well. They can
+/// call no tool at all (<see cref="SessionToolGate"/>), and the app stores what they answer after
+/// checking it. A call that got here all the same would write a trusted memory with none of those
+/// checks, so this tool does not rely on the gate.
+/// </para>
 /// </remarks>
 public sealed class SaveMemoryTool(MemoryRepository memories, AgentSessionRepository sessions, EmbeddingIndexer indexer) : ITool
 {
     private const string RefusedForStrangersText =
         "Nothing was saved: this run reads text written by strangers, so it may not write memories. Go on without saving.";
+
+    private const string RefusedForHiddenRun =
+        "Nothing was saved: this run cannot write memories with a tool. Answer in text; the app saves what it checked.";
 
     private const string NoSession = "Nothing was saved: the conversation this call belongs to does not exist any more.";
 
@@ -106,7 +115,8 @@ public sealed class SaveMemoryTool(MemoryRepository memories, AgentSessionReposi
 
         if (OriginFor(session.Purpose) is not { } origin)
         {
-            return Task.FromResult(ToolOutcome.Failed(RefusedForStrangersText));
+            return Task.FromResult(ToolOutcome.Failed(
+                session.Purpose is SessionPurpose.Memory or SessionPurpose.Consolidation ? RefusedForHiddenRun : RefusedForStrangersText));
         }
 
         // Written in full: in this project "Memory" alone is the namespace TradingAgent.Agent.Memory.
@@ -143,9 +153,9 @@ public sealed class SaveMemoryTool(MemoryRepository memories, AgentSessionReposi
     {
         SessionPurpose.Chat => MemoryOrigin.AgentChat,
         SessionPurpose.Task => MemoryOrigin.Task,
-        SessionPurpose.Memory => MemoryOrigin.Auto,
-        SessionPurpose.Consolidation => MemoryOrigin.Consolidation,
-        // Discovery, import, and any purpose added later until someone decides it may write.
+        // Discovery and import read strangers' text. The hidden memory runs write through the app,
+        // never through a tool: mapped here, they would get a trusted origin without the app's checks.
+        // And any purpose added later, until someone decides it may write.
         _ => null,
     };
 }

@@ -173,6 +173,23 @@ public sealed class SchemaTests
         Assert.Equal(0, SearchChunks(temp, "band"));
     }
 
+    [Fact]
+    public void A_memory_starts_unseen_and_a_session_starts_with_nothing_read()
+    {
+        using var temp = new TempDatabase();
+        temp.Execute(
+            """
+            INSERT INTO agent_sessions (id, started_at) VALUES ('aaaaaaaaaaaaaaaaaaaaaaaa', $now);
+            INSERT INTO agent_memories (id, category, content, created_at, updated_at) VALUES ('bbbbbbbbbbbbbbbbbbbbbbbb', 'general', 'A fact.', $now, $now);
+            """,
+            ("$now", Now));
+
+        Assert.Equal(1, temp.Scalar<long>("SELECT count(*) FROM agent_memories WHERE seen_at IS NULL;"));
+        Assert.Equal(0, temp.Scalar<long>("SELECT memory_saved_through FROM agent_sessions;"));
+        Assert.Equal(1, temp.Scalar<long>("SELECT \"notnull\" FROM pragma_table_info('agent_sessions') WHERE name = 'memory_saved_through';"));
+        Assert.Equal("INTEGER", temp.Scalar<string>("SELECT type FROM pragma_table_info('agent_memories') WHERE name = 'seen_at';"));
+    }
+
     [Theory]
     [InlineData("agent_sessions", "purpose", "'haunted'")]
     [InlineData("agent_memories", "origin", "'stranger'")]

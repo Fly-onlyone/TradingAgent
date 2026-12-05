@@ -39,6 +39,30 @@ The block is released when the run ends.
 The same guard covers every strategy discovery run (see [[Knowledge and Search]]). A new kind of
 unattended run must use it too.
 
+## Runs that cannot trade
+
+| Run | Session | Blocked from trading | Tools |
+|---|---|---|---|
+| Scheduled task the user did not allow to trade | `task_run`, purpose `task` | for the run | all |
+| Strategy discovery | `task_run`, purpose `discovery` | for the run | all |
+| Strategy import | `chat`, purpose `import` | while the import runs | all |
+| Automatic memory saving | `subagent`, purpose `memory`, deleted after the run | for the run | none |
+| Nightly memory consolidation | `subagent`, purpose `consolidation`, deleted after the run | for the run | none |
+
+The run of automatic memory saving reads a conversation and answers in text; the run of the nightly
+consolidation reads memories and answers with a plan. `SessionToolGate` refuses every tool call of
+a session of purpose `memory` or `consolidation`, in the tool host, so for both runtimes. It decides
+by the purpose, which never changes: there is nothing to release and nothing to forget. Such a
+session is a helper's (`subagent`), which the chat list leaves out, and `search_chats` never returns
+one.
+
+Both runs share their plumbing (`MemoryRun`): the hidden session is blocked before the turn, and
+released and deleted after it, also when the turn throws. A session left behind because the app
+stopped in the middle is deleted at the next start, by the service whose run it was.
+
+The consolidation is off until the user switches it on (`memory.consolidation_enabled`), and then
+runs once a night after 03:00. See [[Knowledge and Search]].
+
 ## See also
 
 - [[Agent Runs]]
