@@ -99,6 +99,42 @@ public sealed class MigrationRunnerTests
     }
 
     [Fact]
+    public void A_database_of_version_three_has_its_messages_indexed_by_the_backfill()
+    {
+        using var temp = new TempDatabase(initialize: false);
+        using (var connection = temp.Database.Open())
+        {
+            Assert.Equal(3, MigrationRunner.Apply(connection, [.. MigrationRunner.LoadEmbedded().Take(3)]));
+        }
+
+        temp.Execute(
+            """
+            INSERT INTO agent_sessions (id, session_kind, title, started_at, purpose) VALUES
+                ('s00000000000000000000001', 'chat', 'About leverage', 1, 'chat');
+            INSERT INTO agent_session_messages (id, session_id, role, content, timestamp, status, created_at, updated_at) VALUES
+                ('m00000000000000000000001', 's00000000000000000000001', 'user', 'How much leverage on solana?', 10, 'complete', 10, 10),
+                ('m00000000000000000000002', 's00000000000000000000001', 'assistant', 'Two times at most.', 11, 'complete', 11, 11),
+                ('m00000000000000000000003', 's00000000000000000000001', 'assistant', 'Half written about solana', 12, 'running', 12, 12),
+                ('m00000000000000000000004', 's00000000000000000000001', 'assistant', '  ', 13, 'failed', 13, 13),
+                ('m00000000000000000000005', 's00000000000000000000001', 'system', 'A system note about solana', 14, 'complete', 14, 14);
+            """);
+
+        temp.Database.Initialize();
+
+        Assert.Equal(MigrationRunner.LoadEmbedded().Count, temp.Database.SchemaVersion);
+        Assert.Equal(
+            "m00000000000000000000001,m00000000000000000000002",
+            temp.Scalar<string>("SELECT group_concat(message_id) FROM (SELECT message_id FROM chat_search ORDER BY timestamp);"));
+        Assert.Equal(
+            "m00000000000000000000001",
+            temp.Scalar<string>(
+                "SELECT cs.message_id FROM chat_search_fts JOIN chat_search cs ON cs.seq = chat_search_fts.rowid WHERE chat_search_fts MATCH 'solana';"));
+        // The unfinished reply enters the index when it finishes.
+        temp.Execute("UPDATE agent_session_messages SET status = 'complete' WHERE id = 'm00000000000000000000003';");
+        Assert.Equal(2, temp.Scalar<long>("SELECT count(*) FROM chat_search_fts WHERE chat_search_fts MATCH 'solana';"));
+    }
+
+    [Fact]
     public void Only_migrations_newer_than_the_database_run()
     {
         using var temp = new TempDatabase(initialize: false);

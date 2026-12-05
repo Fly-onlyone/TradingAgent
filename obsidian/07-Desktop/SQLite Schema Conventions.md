@@ -6,8 +6,9 @@ tags: [desktop, data]
 
 > One SQLite file replaces 25 MongoDB collections. The schema is created by the numbered scripts in
 > `src/TradingAgent.Data/Migrations/`: `0001_initial.sql` (everything), `0002_agent_core.sql`
-> (run state of replies and tool calls, the provider transcript) and
-> `0003_memory_origin_and_search.sql` (who wrote what, and the search changes below).
+> (run state of replies and tool calls, the provider transcript),
+> `0003_memory_origin_and_search.sql` (who wrote what, and the search changes below) and
+> `0004_chat_search.sql` (the search index of past conversations).
 
 ## Conventions
 
@@ -27,7 +28,7 @@ The id width is part of a contract: OKX client order ids are `s<24hex-session>-<
 
 - **Infrastructure**: `settings`, `secrets`, `meta`, `logs`, `vectors`, `search_chunks`.
 - **Agent**: `agent_sessions`, `agent_session_messages`, `agent_tool_calls`, `agent_transcript`,
-  `agent_tasks`, `agent_decisions`, `agent_memories`, `notifications`.
+  `chat_search`, `agent_tasks`, `agent_decisions`, `agent_memories`, `notifications`.
 - **Trading**: `orders`, `strategies`, `strategy_knowledge`, `strategy_discovery_cycles`,
   `trade_lessons`, `trading_patterns`.
 - **News**: `news_sources`, `news_articles`, `news_article_assets`, `credibility_events`.
@@ -82,6 +83,19 @@ session it was written in is deleted. Three columns say it:
   `strategy_knowledge` is a kind so far. The pieces of a strategy go when its name or description
   changes or it is deleted. `EmbeddingIndexer` writes them and `KnowledgeSearch` reads them; see
   [[Knowledge and Search]].
+
+- **Past conversations**: `chat_search` has one row for each message of role `user` or `assistant`
+  whose reply is not `running` and whose text is not blank, with its own `seq` key, the `message_id`
+  (unique, `ON DELETE CASCADE`), a copy of `session_id`, `role`, `text` and `timestamp`, and an index
+  on `(session_id, timestamp)`. `chat_search_fts` indexes `text`. The table exists because a message
+  has no integer key that stays: `agent_session_messages` is keyed by a text id, and the Admin page's
+  `VACUUM` renumbers the implicit rowid of such a table, which would leave the FTS5 index pointing at
+  other messages. Three triggers on `agent_session_messages` keep it in step: one adds a message
+  that qualifies, one updates it when `content`, `role` or `status` change (a reply enters when it
+  ends), one removes it when it stops qualifying (the text became blank). A deleted session takes its
+  messages, their `chat_search` rows and their index entries with it, one cascade after the other.
+  Script 4 filled the table from the messages that were there. The agent reads it through
+  `ChatSearchRepository`; see [[Knowledge and Search]].
 
 ## Migrations
 

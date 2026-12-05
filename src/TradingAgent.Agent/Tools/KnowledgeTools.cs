@@ -109,7 +109,8 @@ public sealed class SaveMemoryTool(MemoryRepository memories, AgentSessionReposi
             return Task.FromResult(ToolOutcome.Failed(RefusedForStrangersText));
         }
 
-        Memory memory;
+        // Written in full: in this project "Memory" alone is the namespace TradingAgent.Agent.Memory.
+        Data.Knowledge.Memory memory;
         try
         {
             memory = memories.Add(

@@ -12,6 +12,7 @@ using Microsoft.Extensions.Logging;
 using TradingAgent.Agent.Atk;
 using TradingAgent.Agent.Cli;
 using TradingAgent.Agent.Knowledge;
+using TradingAgent.Agent.Memory;
 using TradingAgent.Agent.Models;
 using TradingAgent.Agent.News;
 using TradingAgent.Agent.Orders;
@@ -310,6 +311,7 @@ public sealed partial class ShellApp : Application
         // over them. Each outside service gets an HTTP client of its own, so that no header set for one
         // (a search key) can reach another.
         services.AddSingleton<MemoryRepository>();
+        services.AddSingleton<ChatSearchRepository>();
         services.AddSingleton<StrategyRepository>();
         services.AddSingleton<KnowledgeIndex>();
         services.AddSingleton<NewsRepository>();
@@ -320,6 +322,12 @@ public sealed partial class ShellApp : Application
             new HttpClient { Timeout = _webTimeout }));
         services.AddSingleton<EmbeddingIndexer>();
         services.AddSingleton<KnowledgeSearch>();
+        // Memory for a run: the block of the system prompt and what is recalled for a message. The
+        // built-in provider is the only one; an outside provider would be added to the manager here.
+        services.AddSingleton<BuiltInMemoryProvider>();
+        services.AddSingleton(provider => new MemoryManager(
+            provider.GetRequiredService<BuiltInMemoryProvider>(),
+            provider.GetRequiredService<ILogger<MemoryManager>>()));
         services.AddSingleton(provider => new BraveSearchClient(
             new HttpClient { Timeout = _webTimeout },
             () => provider.GetRequiredService<ISecretStore>().Reveal(SecretNames.BraveSearchApiKey)));
@@ -339,6 +347,7 @@ public sealed partial class ShellApp : Application
         services.AddSingleton<ITool, GetTradeHistoryTool>();
         services.AddSingleton<ITool, SaveMemoryTool>();
         services.AddSingleton<ITool, SearchMemoryTool>();
+        services.AddSingleton<ITool, SearchChatsTool>();
         services.AddSingleton<ITool, DeleteMemoryTool>();
         services.AddSingleton<ITool, SearchKnowledgeTool>();
         services.AddSingleton<ITool, SaveStrategyTool>();

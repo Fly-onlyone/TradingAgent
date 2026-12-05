@@ -515,39 +515,43 @@ public sealed partial class KnowledgeSearch(
     /// score, the best piece wins, and the result is the strategy, once.
     /// </para>
     /// </remarks>
+    public Task<IReadOnlyList<KnowledgeHit>> SearchAsync(
+        IReadOnlyList<KnowledgeKind> kinds,
+        string query,
+        int limit,
+        CancellationToken cancellationToken) =>
+        SearchAsync(kinds, query, limit, SearchOptions.Usual, cancellationToken);
+
+    /// <summary>
+    /// The search of <see cref="SearchAsync(IReadOnlyList{KnowledgeKind}, string, int, CancellationToken)"/>,
+    /// with what <paramref name="options"/> changes. The ranking is the same.
+    /// </summary>
     public async Task<IReadOnlyList<KnowledgeHit>> SearchAsync(
         IReadOnlyList<KnowledgeKind> kinds,
         string query,
         int limit,
+        SearchOptions options,
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(kinds);
+        ArgumentNullException.ThrowIfNull(options);
         if (string.IsNullOrWhiteSpace(query) || limit <= 0)
         {
             return [];
         }
 
         var embedder = embedders.Resolve();
-        float[]? queryVector = null;
-        if (embedder is not null)
-        {
-            try
-            {
-                queryVector = (await embedder.EmbedAsync([query], cancellationToken).ConfigureAwait(false))[0];
-            }
-            catch (EmbeddingException ex)
-            {
-                // Words still work.
-                LogSemanticFailed(logger, ex);
-            }
-        }
+        var queryVector = embedder is null
+            ? null
+            : await EmbedQuestionAsync(embedder, query, options.MeaningTimeout, cancellationToken).ConfigureAwait(false);
 
+        var wordsQuery = options.Words ?? query;
         var found = new List<(KnowledgeKind Kind, Dictionary<string, double> Words, Dictionary<string, double> Meaning)>();
         foreach (var kind in kinds)
         {
             found.Add((
                 kind,
-                WordScores(kind, query, limit * CandidatesPerResult),
+                WordScores(kind, wordsQuery, limit * CandidatesPerResult),
                 queryVector is null || embedder is null ? [] : MeaningScores(kind, embedder.Name, queryVector, limit * CandidatesPerResult)));
         }
 
@@ -569,19 +573,60 @@ public sealed partial class KnowledgeSearch(
                     : byWords));
             }
 
-            var shown = scored.Where(item => meaning.ContainsKey(item.Id) || words.GetValueOrDefault(item.Id) >= MinimumWordsScore).ToList();
-            if (shown.Count == 0)
+            var shown = scored;
+            if (options.Judge is null)
             {
-                shown = [.. scored.Where(item => words.ContainsKey(item.Id))];
+                shown = [.. scored.Where(item => meaning.ContainsKey(item.Id) || words.GetValueOrDefault(item.Id) >= MinimumWordsScore)];
+                if (shown.Count == 0)
+                {
+                    shown = [.. scored.Where(item => words.ContainsKey(item.Id))];
+                }
+            }
+
+            var kept = index.Load(kind, shown)
+                .Select(hit => hit with { Words = words.GetValueOrDefault(hit.Id), Meaning = meaning.GetValueOrDefault(hit.Id) });
+            if (options.Judge is { } judge)
+            {
+                kept = kept.Select(judge).OfType<KnowledgeHit>();
             }
 
             // The minimum comes before the fading: it asks whether the text matches, not how old it is.
             // The results of a kind are chosen for difference already here. Cut by score first, two that
             // say the same could be all a kind brings to a short list.
-            hits.AddRange(Diversify([.. index.Load(kind, shown).Select(hit => Fade(hit, now)).OrderByDescending(hit => hit.Score)], limit));
+            hits.AddRange(Diversify([.. kept.Select(hit => Fade(hit, now)).OrderByDescending(hit => hit.Score)], limit));
         }
 
         return Diversify([.. hits.OrderByDescending(hit => hit.Score)], limit);
+    }
+
+    /// <summary>
+    /// The vector of the question, or null when the provider failed or took longer than
+    /// <paramref name="timeout"/>. Null means: go on by words.
+    /// </summary>
+    private async Task<float[]?> EmbedQuestionAsync(IEmbedder embedder, string query, TimeSpan? timeout, CancellationToken cancellationToken)
+    {
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        if (timeout is { } wait)
+        {
+            limit.CancelAfter(wait);
+        }
+
+        try
+        {
+            return (await embedder.EmbedAsync([query], limit.Token).ConfigureAwait(false))[0];
+        }
+        catch (EmbeddingException ex)
+        {
+            // Words still work.
+            LogSemanticFailed(logger, ex);
+            return null;
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            // The time given for meaning is over, not the search: words still work.
+            LogSemanticSlow(logger);
+            return null;
+        }
     }
 
     /// <summary>
@@ -758,5 +803,47 @@ public sealed partial class KnowledgeSearch(
 
     [LoggerMessage(Level = LogLevel.Warning, Message = "Search by meaning failed; the search used words only.")]
     private static partial void LogSemanticFailed(ILogger logger, Exception exception);
+
+    [LoggerMessage(Level = LogLevel.Information, Message = "The embedding provider did not answer in the time a search had; the search used words only.")]
+    private static partial void LogSemanticSlow(ILogger logger);
+}
+
+/// <summary>What one search does differently from the usual one.</summary>
+public sealed record SearchOptions
+{
+    public static SearchOptions Usual { get; } = new();
+
+    /// <summary>
+    /// The longest the search waits for the embedding of the question. After that it goes on by words
+    /// alone, as it does when the provider fails. Null waits as long as the provider takes.
+    /// </summary>
+    /// <remarks>
+    /// For a search nobody asked for (recall before a turn): a slow embedding provider must not hold
+    /// the user's message back.
+    /// </remarks>
+    public TimeSpan? MeaningTimeout { get; init; }
+
+    /// <summary>
+    /// The text the search by words reads, when that is not the question itself. The search by meaning
+    /// always reads the question.
+    /// </summary>
+    public string? Words { get; init; }
+
+    /// <summary>
+    /// Asked of every result that words or meaning found, before the best are chosen: the result to
+    /// keep, or null to drop it. The result it returns may carry another score, and is ranked by that.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// With a judge the search asks no minimum words score itself. For a caller with a bar of its own
+    /// (recall): dropped after the search, a result would already have taken the place of one the
+    /// caller wants, in its kind and in the list of all kinds.
+    /// </para>
+    /// <para>
+    /// The judge sees <see cref="KnowledgeHit.Words"/> and <see cref="KnowledgeHit.Meaning"/>, and the
+    /// score before any fading.
+    /// </para>
+    /// </remarks>
+    public Func<KnowledgeHit, KnowledgeHit?>? Judge { get; init; }
 }
 

@@ -69,6 +69,18 @@ prompt as text, when:
 
 Cancelling ends the process; the next run resumes.
 
+### The recalled block
+
+What the app recalled for a message ([[Agent Runs]]) is sent with it: `ClaudeCliRuntime.Prompt`
+writes the user's words, an empty line, then the `<recalled>` block (`RunContext.ModelText`).
+
+- **In a resumed conversation** that is the whole prompt.
+- **In a new conversation** it comes last, after "The user now says:". The earlier turns in front of
+  it are told as the chat shows them, without the blocks they once had.
+- Claude Code keeps the message, block included, in its own history, as the app's own loop keeps it
+  in the transcript. The chat shows the user's words only.
+- The block is not in the system prompt file: that file must stay the same text from run to run.
+
 ## The subscription
 
 What Anthropic's page on Claude Code's terms says (read 2026-11-23; the page is the authority, this is

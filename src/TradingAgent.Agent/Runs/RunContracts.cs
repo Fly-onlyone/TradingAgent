@@ -21,6 +21,24 @@ public sealed record RunContext
     /// cannot be sent to this runtime. The runtime then starts over from <see cref="EarlierMessages"/>.
     /// </summary>
     public bool RuntimeChanged { get; init; }
+
+    /// <summary>
+    /// What the app remembers that may bear on <see cref="UserText"/>, as one fenced block; null when
+    /// nothing was recalled.
+    /// </summary>
+    /// <remarks>
+    /// It is for the model only. The chat shows and stores the user's own words, so that a message
+    /// reads as it was typed and a memory deleted later is not left on the screen.
+    /// </remarks>
+    public string? Recalled { get; init; }
+
+    /// <summary>What the model is given as the user's turn: the user's words, then the recalled block.</summary>
+    /// <remarks>
+    /// The block comes after the words, with the message it belongs to and not in the system prompt:
+    /// the system prompt and the earlier turns then stay the same text, and the provider's cache of
+    /// them stays valid.
+    /// </remarks>
+    public string ModelText => Recalled is null ? UserText : $"{UserText}\n\n{Recalled}";
 }
 
 /// <summary>How a runtime's work on a reply ended.</summary>

@@ -38,6 +38,10 @@ One kind at a time: chats and task runs, memories, strategies, lessons and patte
 notifications, log entries. Orders are not offered: they are a mirror of what OKX holds and would
 come back.
 
+Deleting chats and task runs also clears their search index: the sessions take their messages and
+the messages their `chat_search` rows with them ([[SQLite Schema Conventions]]), so the agent cannot
+find a conversation the user deleted.
+
 Restore and delete take two presses ([[App Pages]]).
 
 ## Email

@@ -16,7 +16,7 @@ public sealed class SchemaTests
         string[] expected =
         [
             "agent_decisions", "agent_memories", "agent_session_messages", "agent_sessions", "agent_tasks",
-            "agent_tool_calls", "agent_transcript", "credibility_events", "logs", "meta", "news_article_assets", "news_articles",
+            "agent_tool_calls", "agent_transcript", "chat_search", "credibility_events", "logs", "meta", "news_article_assets", "news_articles",
             "news_sources", "notifications", "orders", "search_chunks", "secrets", "settings", "strategies",
             "strategy_discovery_cycles", "strategy_knowledge", "trade_lessons", "trading_patterns", "vectors",
         ];
@@ -34,6 +34,33 @@ public sealed class SchemaTests
         }
 
         Assert.Equal(expected, actual);
+    }
+
+    [Fact]
+    public void The_chat_search_triggers_and_index_exist()
+    {
+        using var temp = new TempDatabase();
+
+        var triggers = new List<string>();
+        using (var connection = temp.Database.Open())
+        {
+            using var command = connection.CreateCommand();
+            command.CommandText = "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE '%chat_search%' ORDER BY name;";
+            using var reader = command.ExecuteReader();
+            while (reader.Read())
+            {
+                triggers.Add(reader.GetString(0));
+            }
+        }
+
+        Assert.Equal(
+            [
+                "agent_session_messages_chat_search_insert", "agent_session_messages_chat_search_remove",
+                "agent_session_messages_chat_search_update", "chat_search_fts_delete", "chat_search_fts_insert", "chat_search_fts_update",
+            ],
+            triggers);
+        Assert.Equal(1, temp.Scalar<long>("SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = 'ix_chat_search_session';"));
+        Assert.Equal(1, temp.Scalar<long>("SELECT count(*) FROM sqlite_master WHERE name = 'chat_search_fts' AND sql LIKE '%remove_diacritics 2%';"));
     }
 
     [Fact]

@@ -1,7 +1,9 @@
 using System.Collections.Concurrent;
 using Microsoft.Extensions.Logging;
+using TradingAgent.Agent.Memory;
 using TradingAgent.Agent.Models;
 using TradingAgent.Core.Agent;
+using TradingAgent.Core.Memory;
 using TradingAgent.Data.Agent;
 
 namespace TradingAgent.Agent.Runs;
@@ -11,12 +13,19 @@ namespace TradingAgent.Agent.Runs;
 /// records how it ended. Every way a run can end (answer, failure, cancel, time limit) leaves a stored
 /// reply with a final state and a <see cref="RunFinished"/> event.
 /// </summary>
+/// <remarks>
+/// Before the runtime is called, the runner asks memory what bears on the user's message
+/// (<see cref="MemoryManager.RecallAsync"/>) and hands the answer to the runtime in
+/// <see cref="RunContext.Recalled"/>. The stored message keeps the user's own words. Without a
+/// <see cref="MemoryManager"/> nothing is recalled.
+/// </remarks>
 public sealed partial class AgentRunner(
     AgentSessionRepository sessions,
     SessionMessageRepository messages,
     IAgentEvents events,
     IAgentRuntimeResolver runtimes,
-    ILogger<AgentRunner> logger)
+    ILogger<AgentRunner> logger,
+    MemoryManager? memory = null)
 {
     /// <summary>Longest a reply may take. A run that is still going after this is treated as stuck.</summary>
     public static readonly TimeSpan RunTimeout = TimeSpan.FromMinutes(20);
@@ -92,6 +101,12 @@ public sealed partial class AgentRunner(
 
             var stored = recorder.Save(outcome.Status, outcome.Error);
             events.Publish(new RunFinished(sessionId, reply.Id, outcome.Status, outcome.Error));
+            // Not awaited: what a memory provider learns from the turn is its own work, in the
+            // background. The run is over and nothing it does there can change that.
+            memory?.TurnFinished(new TurnRecord(sessionId, session.Purpose, userText, stored?.Content ?? string.Empty)
+            {
+                Completed = outcome.Status == MessageStatus.Complete,
+            });
             return new RunResult(RunResultKind.Finished, stored);
         }
         finally
@@ -124,6 +139,12 @@ public sealed partial class AgentRunner(
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancel.Token, timeLimit.Token);
         try
         {
+            // What the app remembers that bears on this message. It waits a moment at most, and it is
+            // null for small talk and for the runs that read strangers' text. The user's message is
+            // stored already, without it.
+            var recalled = memory is null
+                ? null
+                : await memory.RecallAsync(session.Purpose, userText, linked.Token).ConfigureAwait(false);
             return await resolved.Runtime
                 .ExecuteAsync(
                     new RunContext
@@ -134,6 +155,7 @@ public sealed partial class AgentRunner(
                         EarlierMessages = earlier,
                         // A session that never ran has nothing stored to start over from.
                         RuntimeChanged = runtimeChanged && session.Provider is not null,
+                        Recalled = recalled,
                     },
                     recorder,
                     linked.Token)
