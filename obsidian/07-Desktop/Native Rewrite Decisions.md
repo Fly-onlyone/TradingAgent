@@ -21,7 +21,7 @@ tags: [desktop, decision]
   WinUI 3 failed the idle-memory gate (120 MB). The owner chose Avalonia over GPUI.
 - **Windows first** on a cross-platform toolkit. Windows-only code sits in
   `TradingAgent.Platform.Windows` behind interfaces from `TradingAgent.Core`.
-- **Full rewrite in one language.** No Python, no webview. IDE: Rider.
+- **Full rewrite in one language.** No Python, no webview.
 
 ## Data
 

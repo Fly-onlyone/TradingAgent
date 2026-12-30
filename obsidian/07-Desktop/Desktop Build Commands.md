@@ -37,7 +37,6 @@ tags: [desktop, operations]
   the next run, downloads again when it cannot, and runs `npm audit signatures`, so it needs the network
   each time. Without it the Knowledge page says the kit was not found.
   The live tests need it too ([[Memory Service Sidecar]]).
-- Open `TradingAgent.slnx` in Rider as a **solution**. Opened as a folder, Rider does not analyze C#.
 - Publishing needs the Visual Studio C++ build tools (the Native AOT linker).
 - More traps: [[Desktop Build Gotchas]].
 
