@@ -14,5 +14,4 @@ How the app is put together is written in the vault, under `obsidian/07-Desktop/
 - [Trades and Learning](../../obsidian/07-Desktop/Trades%20and%20Learning.md): profit and loss, lessons, patterns
 - [Admin and Backup](../../obsidian/07-Desktop/Admin%20and%20Backup.md): log, backup, restore, email
 
-Zone index: [`obsidian/07-Desktop/_index.md`](../../obsidian/07-Desktop/_index.md). The vault's zones
-`00` to `06` describe the previous app and are history.
+Zone index: [`obsidian/07-Desktop/_index.md`](../../obsidian/07-Desktop/_index.md).

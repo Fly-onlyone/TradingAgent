@@ -21,5 +21,3 @@
 - **Plain, short sentences.** One idea per sentence. Say what a thing does for the user or the
   caller.
 - **Comments inside a method** are for the line that would otherwise be "fixed" by the next reader.
-- **Vault notes** (`obsidian/07-Desktop/`): update the note in the same pull request as the code
-  that makes it stale.
