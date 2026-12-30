@@ -3,12 +3,15 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "The memory kit: a sidecar that wraps Mem0 open source for the app. Pins what is bundled with the app. To update: change a version here, run `npm install --package-lock-only --ignore-scripts`, update the hash file of the better-sqlite3 prebuilt when that version changes, and run the tests.",
+  "description": "The memory kit: a sidecar that wraps Mem0 open source for the app. Pins what is bundled with the app. To update: change a version here, run `npm install --package-lock-only --ignore-scripts`, update the hash file of the better-sqlite3 prebuilt when that version changes, and run the tests. zod is overridden to 4 because mem0ai asks for ^3, which has no fix for GHSA-mrhx-c7xc-m3w5: drop the override when mem0ai asks for a fixed zod itself.",
   "scripts": {
     "test": "node --test --test-concurrency=1 --test-timeout=90000 \"test/*.test.mjs\""
   },
   "dependencies": {
     "better-sqlite3": "12.11.1",
     "mem0ai": "3.3.1"
+  },
+  "overrides": {
+    "zod": "4.6.7"
   }
 }

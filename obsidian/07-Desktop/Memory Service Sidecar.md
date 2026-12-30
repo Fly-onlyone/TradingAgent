@@ -52,6 +52,8 @@ typing a model name is one restart, not one per key.
 - **`build/memory-kit/server.mjs`** speaks the same MCP flavour as the trade kit (`McpClient`,
   JSON-RPC over standard input and output, one line per message). Mem0 is `mem0ai` 3.3.1, pinned in
   `package.json` and `package-lock.json`. Its vector store is SQLite through `better-sqlite3` 12.11.1.
+  `zod` is overridden to 4 there, outside Mem0's declared `^3`; the `description` in `package.json`
+  says why and when to drop the override.
 - **No second Node.** A release runs the kit with the Node of the trade kit bundle (`atk\node\node.exe`,
   Node 22), found at `memory-kit\server.mjs` next to the exe (`MemoryKitCommandResolver`).
 - **`better-sqlite3` is the one package with an install script**, which would download its native
